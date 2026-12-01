@@ -97,6 +97,19 @@ export class InfiniteSketchView extends TextFileView {
         onFitView: () => this.controller?.fitToContent(),
         onResetRotation: () => this.controller?.resetRotation(),
         onExportSVG: () => void this.exportSVG(),
+        onAddText: (text) => {
+          this.controller?.addTextAtCenter(text);
+        },
+        onEditText: (id, text) => {
+          this.controller?.updateTextContent(id, text);
+        },
+        onOpenLink: (link) => {
+          if (link.type === "wikilink") {
+            void this.app.workspace.openLinkText(link.target, this.file?.path ?? "", false);
+          } else {
+            window.open(link.target, "_blank");
+          }
+        },
         onSelectionColor: (c) => this.controller?.updateSelectedColor(c),
         onSelectionWidthScale: (f) => this.controller?.scaleSelectedWidth(f),
         onSelectionBringFront: () => this.controller?.bringSelectedToFront(),
@@ -114,11 +127,13 @@ export class InfiniteSketchView extends TextFileView {
       this.plugin.settings,
       {
         onDocumentChanged: () => this.scheduleSave(),
-        onSelectionChanged: (count) => this.ui?.updateSelectionCount(count),
+        onSelectionChanged: (count, selText) =>
+          this.ui?.updateSelectionCount(count, selText),
         onViewportChanged: (vp) => this.ui?.updateViewportState(vp),
         onHistoryChanged: (canUndo, canRedo) =>
           this.ui?.updateHistoryState(canUndo, canRedo),
         onToolIndexShortcut: (idx) => this.ui?.selectToolByIndex(idx),
+        onSelectModeShortcut: () => this.ui?.toggleSelectMode(),
         onShowToast: (msg) => this.ui?.showToast(msg),
       }
     );

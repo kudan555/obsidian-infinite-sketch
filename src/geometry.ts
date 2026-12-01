@@ -1,4 +1,4 @@
-import { BBox, generateId, getStrokeLayer, Stroke, StrokePoint, Viewport } from "./types";
+import { BBox, generateId, getStrokeLayer, Stroke, StrokePoint, TextItem, Viewport } from "./types";
 
 export interface Point2D {
   x: number;
@@ -442,4 +442,56 @@ export function transformStrokePoints(
       p[2],
     ];
   });
+}
+
+/** Format display text (strip [[ ]] brackets for clean rendering while preserving raw link). */
+export function formatDisplayText(raw: string): string {
+  return raw.replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, "$2").replace(/\[\[([^\]]+)\]\]/g, "$1");
+}
+
+/** Estimate world-space bounding box of a TextItem. */
+export function computeTextBBox(item: Pick<TextItem, "x" | "y" | "text" | "fontSize">): BBox {
+  const display = formatDisplayText(item.text);
+  const lines = display.split("\n");
+  let maxCols = 1;
+  for (const line of lines) {
+    // Full-width CJK chars are ~1.0em, ASCII ~0.6em
+    let cols = 0;
+    for (let i = 0; i < line.length; i++) {
+      cols += line.charCodeAt(i) > 255 ? 1.0 : 0.62;
+    }
+    if (cols > maxCols) maxCols = cols;
+  }
+  const w = Math.max(item.fontSize * 1.5, maxCols * item.fontSize + 12);
+  const h = Math.max(item.fontSize * 1.4, lines.length * item.fontSize * 1.35 + 8);
+  return [
+    round2(item.x - 4),
+    round2(item.y - 4),
+    round2(item.x + w),
+    round2(item.y + h),
+  ];
+}
+
+export function pointInBBox(wx: number, wy: number, bbox: BBox, pad = 0): boolean {
+  return (
+    wx >= bbox[0] - pad &&
+    wx <= bbox[2] + pad &&
+    wy >= bbox[1] - pad &&
+    wy <= bbox[3] + pad
+  );
+}
+
+export function combineAllBBoxes(bboxes: BBox[]): BBox | null {
+  if (bboxes.length === 0) return null;
+  let minX = Infinity,
+    minY = Infinity,
+    maxX = -Infinity,
+    maxY = -Infinity;
+  for (const b of bboxes) {
+    if (b[0] < minX) minX = b[0];
+    if (b[1] < minY) minY = b[1];
+    if (b[2] > maxX) maxX = b[2];
+    if (b[3] > maxY) maxY = b[3];
+  }
+  return [minX, minY, maxX, maxY];
 }

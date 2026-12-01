@@ -22,6 +22,18 @@ export interface Stroke {
   bbox: BBox;
 }
 
+export interface TextItem {
+  id: string;
+  x: number;
+  y: number;
+  text: string;
+  color: string;
+  fontSize: number;
+  rotation: number;
+  layer: number;
+  bbox: BBox;
+}
+
 export interface Viewport {
   /** World coordinate at screen center X */
   x: number;
@@ -39,6 +51,7 @@ export interface VecSketchDocument {
   background: BackgroundStyle;
   gridSize: number;
   strokes: Stroke[];
+  texts?: TextItem[];
 }
 
 export interface ToolSlot {
@@ -71,6 +84,7 @@ export interface InfiniteSketchSettings {
   defaultBackground: BackgroundStyle;
   palmRejection: boolean;
   wheelSide: "left" | "right";
+  wheelSlotCount: number;
   twoFingerUndo: boolean;
   rotationSnap: boolean;
   toolSlots: ToolSlot[];
@@ -97,6 +111,7 @@ export const COPIC_PALETTE: { name: string; hex: string }[] = [
   { name: "Sepia", hex: "#7c4a2d" },
 ];
 
+/** Default drawing wheel slots (Select & Text live in the top bar) */
 export const DEFAULT_TOOL_SLOTS: ToolSlot[] = [
   {
     id: "slot-fixed-pen",
@@ -121,17 +136,6 @@ export const DEFAULT_TOOL_SLOTS: ToolSlot[] = [
     pressureSensitivity: 0.9,
   },
   {
-    id: "slot-marker",
-    kind: "marker",
-    label: "マーカー",
-    icon: "highlighter",
-    color: "#eab308",
-    width: 16.0,
-    opacity: 0.35,
-    smoothing: 0.28,
-    pressureSensitivity: 0.1,
-  },
-  {
     id: "slot-fill",
     kind: "fill",
     label: "範囲塗り",
@@ -154,15 +158,15 @@ export const DEFAULT_TOOL_SLOTS: ToolSlot[] = [
     pressureSensitivity: 0,
   },
   {
-    id: "slot-lasso",
-    kind: "lasso",
-    label: "選択",
-    icon: "lasso",
-    color: "#3b82f6",
-    width: 2.0,
+    id: "slot-sub-pen",
+    kind: "pen",
+    label: "赤ペン",
+    icon: "pen-line",
+    color: "#dc2626",
+    width: 2.4,
     opacity: 1.0,
-    smoothing: 0,
-    pressureSensitivity: 0,
+    smoothing: 0.18,
+    pressureSensitivity: 0.0,
   },
 ];
 
@@ -186,6 +190,16 @@ export const DEFAULT_PRESETS: PenPreset[] = [
     opacity: 1.0,
     smoothing: 0.22,
     pressureSensitivity: 0.95,
+  },
+  {
+    id: "preset-highlighter",
+    name: "蛍光マーカー",
+    kind: "marker",
+    color: "#eab308",
+    width: 16.0,
+    opacity: 0.35,
+    smoothing: 0.28,
+    pressureSensitivity: 0.0,
   },
   {
     id: "preset-red-memo",
@@ -234,6 +248,7 @@ export const DEFAULT_SETTINGS: InfiniteSketchSettings = {
   defaultBackground: "paper",
   palmRejection: true,
   wheelSide: "left",
+  wheelSlotCount: 5,
   twoFingerUndo: true,
   rotationSnap: true,
   toolSlots: DEFAULT_TOOL_SLOTS.map((s) => ({ ...s })),
@@ -247,6 +262,7 @@ export function createEmptyDocument(background: BackgroundStyle = "paper"): VecS
     background,
     gridSize: 40,
     strokes: [],
+    texts: [],
   };
 }
 
@@ -259,23 +275,44 @@ export function getStrokeLayer(stroke: Stroke): number {
   return stroke.tool === "fill" ? 0 : 1;
 }
 
+/** Extract Obsidian [[wikilinks]] and URLs from a text string. */
+export function extractLinkTarget(
+  text: string
+): { type: "wikilink" | "url"; target: string } | null {
+  const wiki = text.match(/\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/);
+  if (wiki && wiki[1]) {
+    return { type: "wikilink", target: wiki[1].trim() };
+  }
+  const url = text.match(/https?:\/\/[^\s)]+/);
+  if (url && url[0]) {
+    return { type: "url", target: url[0] };
+  }
+  return null;
+}
+
 /**
- * Serialize a VecSketchDocument to either .vecsketch.md (Markdown wrapped)
+ * Serialize a VecSketchDocument to either .vecsketch.md (Markdown wrapped + wikilinks for Graph View!)
  * or raw .vecsketch JSON.
  */
 export function serializeSketchFile(doc: VecSketchDocument, isMarkdown: boolean): string {
   const json = JSON.stringify(doc);
   if (!isMarkdown) return json;
-  return [
-    "---",
-    "infinite-sketch: true",
-    "---",
-    "",
-    "```infinite-sketch-json",
-    json,
-    "```",
-    "",
-  ].join("\n");
+
+  // Collect all [[wikilinks]] from text boxes so Obsidian Graph View & Backlinks index them!
+  const wikilinks = new Set<string>();
+  for (const t of doc.texts ?? []) {
+    const matches = t.text.matchAll(/\[\[([^\]]+)\]\]/g);
+    for (const m of matches) {
+      wikilinks.add(`[[${m[1]}]]`);
+    }
+  }
+
+  const lines: string[] = ["---", "infinite-sketch: true", "---"];
+  if (wikilinks.size > 0) {
+    lines.push("", Array.from(wikilinks).join(" "));
+  }
+  lines.push("", "```infinite-sketch-json", json, "```", "");
+  return lines.join("\n");
 }
 
 /**
@@ -301,6 +338,9 @@ export function parseSketchFile(
   try {
     const parsed = JSON.parse(jsonStr);
     if (parsed && parsed.version === 1 && Array.isArray(parsed.strokes)) {
+      if (!Array.isArray(parsed.texts)) {
+        parsed.texts = [];
+      }
       return parsed as VecSketchDocument;
     }
   } catch {

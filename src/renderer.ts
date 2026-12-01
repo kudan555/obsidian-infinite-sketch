@@ -1,5 +1,19 @@
-import { bboxesOverlap, combineBBoxes, getVisibleWorldBBox, Point2D } from "./geometry";
-import { BackgroundStyle, getStrokeLayer, Stroke, VecSketchDocument } from "./types";
+import {
+  bboxesOverlap,
+  combineAllBBoxes,
+  combineBBoxes,
+  formatDisplayText,
+  getVisibleWorldBBox,
+  Point2D,
+} from "./geometry";
+import {
+  BackgroundStyle,
+  extractLinkTarget,
+  getStrokeLayer,
+  Stroke,
+  TextItem,
+  VecSketchDocument,
+} from "./types";
 
 export interface SelectionTransform {
   dx: number;
@@ -64,35 +78,47 @@ export function renderCanvas(
   // 4. Draw subtle origin crosshair
   drawOriginMarker(ctx, vp.zoom, doc.background.startsWith("dark"));
 
-  // 5. Render unselected visible strokes sorted by layer (background fill layer 0 first!)
+  // 5. Render unselected visible strokes & texts sorted by layer
   const strokes = doc.strokes;
+  const texts = doc.texts ?? [];
   const hasSelection = overlay.selectedIds.size > 0;
   const xf = overlay.selectionTransform;
   const activeIsBgFill =
     overlay.activeStroke !== null && getStrokeLayer(overlay.activeStroke) <= 0;
 
-  // Collect layers present so we preserve exact layer ordering without mutating doc.strokes
-  const layerBuckets = new Map<number, Stroke[]>();
+  type DrawEntry = { kind: "stroke"; item: Stroke } | { kind: "text"; item: TextItem };
+  const layerBuckets = new Map<number, DrawEntry[]>();
+
+  const pushEntry = (layer: number, entry: DrawEntry) => {
+    let bucket = layerBuckets.get(layer);
+    if (!bucket) {
+      bucket = [];
+      layerBuckets.set(layer, bucket);
+    }
+    bucket.push(entry);
+  };
+
   for (let i = 0; i < strokes.length; i++) {
     const s = strokes[i];
     if (hasSelection && overlay.selectedIds.has(s.id)) continue;
     if (!bboxesOverlap(s.bbox, visibleBBox)) continue;
-    const l = getStrokeLayer(s);
-    let bucket = layerBuckets.get(l);
-    if (!bucket) {
-      bucket = [];
-      layerBuckets.set(l, bucket);
-    }
-    bucket.push(s);
+    pushEntry(getStrokeLayer(s), { kind: "stroke", item: s });
   }
+  for (let i = 0; i < texts.length; i++) {
+    const t = texts[i];
+    if (hasSelection && overlay.selectedIds.has(t.id)) continue;
+    if (!bboxesOverlap(t.bbox, visibleBBox)) continue;
+    pushEntry(t.layer ?? 1, { kind: "text", item: t });
+  }
+
   const sortedLayers = Array.from(layerBuckets.keys()).sort((a, b) => a - b);
 
   // Draw background layers (layer <= 0)
   for (const l of sortedLayers) {
     if (l > 0) break;
-    const list = layerBuckets.get(l)!;
-    for (let i = 0; i < list.length; i++) {
-      drawStroke(ctx, list[i]);
+    for (const entry of layerBuckets.get(l)!) {
+      if (entry.kind === "stroke") drawStroke(ctx, entry.item);
+      else drawTextItem(ctx, entry.item);
     }
   }
 
@@ -104,13 +130,13 @@ export function renderCanvas(
   // Draw normal & foreground layers (layer > 0)
   for (const l of sortedLayers) {
     if (l <= 0) continue;
-    const list = layerBuckets.get(l)!;
-    for (let i = 0; i < list.length; i++) {
-      drawStroke(ctx, list[i]);
+    for (const entry of layerBuckets.get(l)!) {
+      if (entry.kind === "stroke") drawStroke(ctx, entry.item);
+      else drawTextItem(ctx, entry.item);
     }
   }
 
-  // 6. Render selected strokes in a single transformed group (zero allocation during drag/scale/rotate!)
+  // 6. Render selected strokes & texts in a single transformed group
   if (hasSelection) {
     ctx.save();
     if (xf) {
@@ -123,18 +149,31 @@ export function renderCanvas(
       }
     }
     const selectedStrokes: Stroke[] = [];
+    const selectedTexts: TextItem[] = [];
+    const selEntries: { layer: number; entry: DrawEntry }[] = [];
+
     for (let i = 0; i < strokes.length; i++) {
       const s = strokes[i];
       if (!overlay.selectedIds.has(s.id)) continue;
       selectedStrokes.push(s);
+      selEntries.push({ layer: getStrokeLayer(s), entry: { kind: "stroke", item: s } });
     }
-    selectedStrokes.sort((a, b) => getStrokeLayer(a) - getStrokeLayer(b));
-    for (const s of selectedStrokes) {
-      drawStroke(ctx, s);
+    for (let i = 0; i < texts.length; i++) {
+      const t = texts[i];
+      if (!overlay.selectedIds.has(t.id)) continue;
+      selectedTexts.push(t);
+      selEntries.push({ layer: t.layer ?? 1, entry: { kind: "text", item: t } });
+    }
+    selEntries.sort((a, b) => a.layer - b.layer);
+    for (const e of selEntries) {
+      if (e.entry.kind === "stroke") drawStroke(ctx, e.entry.item);
+      else drawTextItem(ctx, e.entry.item);
     }
 
-    // Selection bounding box + corner resize handles + top rotate handle
-    const selBox = combineBBoxes(selectedStrokes);
+    const selBox = combineAllBBoxes([
+      ...selectedStrokes.map((s) => s.bbox),
+      ...selectedTexts.map((t) => t.bbox),
+    ]);
     if (selBox) {
       const invScale = 1 / (vp.zoom * (xf ? Math.max(0.05, xf.scale) : 1));
       const pad = 10 * invScale;
@@ -185,9 +224,10 @@ export function renderCanvas(
       ctx.lineWidth = 1.5 * invScale;
       ctx.stroke();
 
-      // Single-stroke endpoint pull handles (for non-fill strokes)
+      // Single-stroke endpoint pull handles (only when 1 non-fill stroke and 0 texts selected)
       if (
         selectedStrokes.length === 1 &&
+        selectedTexts.length === 0 &&
         selectedStrokes[0].tool !== "fill" &&
         selectedStrokes[0].points.length >= 2
       ) {
@@ -436,6 +476,38 @@ function drawStroke(ctx: CanvasRenderingContext2D, stroke: Stroke): void {
   ctx.closePath();
   ctx.fill();
 
+  ctx.restore();
+}
+
+function drawTextItem(ctx: CanvasRenderingContext2D, item: TextItem): void {
+  const display = formatDisplayText(item.text);
+  const lines = display.split("\n");
+  const isLink = extractLinkTarget(item.text) !== null;
+  const lineH = item.fontSize * 1.35;
+
+  ctx.save();
+  ctx.translate(item.x, item.y);
+  if (item.rotation) {
+    ctx.rotate(item.rotation);
+  }
+  ctx.font = `${item.fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif`;
+  ctx.textBaseline = "top";
+  ctx.fillStyle = isLink ? "#2563eb" : item.color;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const y = i * lineH;
+    ctx.fillText(line, 0, y);
+    if (isLink && line.trim().length > 0) {
+      const m = ctx.measureText(line);
+      ctx.strokeStyle = "#2563eb";
+      ctx.lineWidth = Math.max(1, item.fontSize * 0.06);
+      ctx.beginPath();
+      ctx.moveTo(0, y + item.fontSize * 1.08);
+      ctx.lineTo(m.width, y + item.fontSize * 1.08);
+      ctx.stroke();
+    }
+  }
   ctx.restore();
 }
 

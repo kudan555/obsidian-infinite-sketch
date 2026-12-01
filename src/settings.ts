@@ -71,6 +71,21 @@ export class InfiniteSketchSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
+      .setName("ツールホイールのスロット数")
+      .setDesc("ホイールに並べるツールの個数（4〜8個）。ホイールは上下ドラッグでくるくる回せます（次回開いたときに反映）")
+      .addSlider((slider) =>
+        slider
+          .setLimits(4, 8, 1)
+          .setValue(this.plugin.settings.wheelSlotCount)
+          .setDynamicTooltip()
+          .onChange(async (value) => {
+            this.plugin.settings.wheelSlotCount = value;
+            this.plugin.syncWheelSlots();
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
       .setName("2本指タップ Undo / 3本指タップ Redo")
       .setDesc("Android などのタッチ操作で 2本指タップで元に戻す、3本指タップでやり直します")
       .addToggle((toggle) =>

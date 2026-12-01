@@ -115,16 +115,43 @@ export default class InfiniteSketchPlugin extends Plugin {
   async loadSettings(): Promise<void> {
     const loaded = (await this.loadData()) ?? {};
     this.settings = Object.assign({}, DEFAULT_SETTINGS, loaded);
-    // Ensure v0.4 6-slot wheel & presets exist when upgrading from earlier versions
-    if (
-      !Array.isArray(this.settings.toolSlots) ||
-      this.settings.toolSlots.length !== DEFAULT_TOOL_SLOTS.length
-    ) {
-      this.settings.toolSlots = DEFAULT_TOOL_SLOTS.map((s) => ({ ...s }));
-    }
+    this.syncWheelSlots();
+
     if (!Array.isArray(this.settings.presets) || this.settings.presets.length === 0) {
       this.settings.presets = DEFAULT_PRESETS.map((p) => ({ ...p }));
     }
+  }
+
+  syncWheelSlots(): void {
+    const desiredCount = Math.min(8, Math.max(4, this.settings.wheelSlotCount || 5));
+    this.settings.wheelSlotCount = desiredCount;
+
+    let slots = Array.isArray(this.settings.toolSlots)
+      ? this.settings.toolSlots.filter((s) => s.kind !== "lasso")
+      : [];
+
+    if (slots.length < 4) {
+      slots = DEFAULT_TOOL_SLOTS.map((s) => ({ ...s }));
+    }
+
+    while (slots.length < desiredCount) {
+      const idx = slots.length + 1;
+      slots.push({
+        id: `slot-extra-${idx}`,
+        kind: "pen",
+        label: `ペン ${idx}`,
+        icon: "pen-line",
+        color: "#1d4e89",
+        width: 2.6,
+        opacity: 1.0,
+        smoothing: 0.18,
+        pressureSensitivity: 0.0,
+      });
+    }
+    if (slots.length > desiredCount) {
+      slots = slots.slice(0, desiredCount);
+    }
+    this.settings.toolSlots = slots;
   }
 
   async saveSettings(): Promise<void> {

@@ -1,9 +1,12 @@
 import {
-  combineBBoxes,
+  combineAllBBoxes,
   computeBBox,
+  computeTextBBox,
   deformStrokeEndpoint,
   findNearestStroke,
   Point2D,
+  pointInBBox,
+  pointInPolygon,
   round2,
   screenToWorld,
   simplifyPoints,
@@ -12,11 +15,13 @@ import {
   transformStrokePoints,
 } from "./geometry";
 import {
+  cloneState,
   cloneStroke,
+  cloneText,
   createAddStrokesCommand,
   createModifyStrokesCommand,
-  createRemoveStrokesCommand,
-  createSnapshotReplaceCommand,
+  createStateSnapshotCommand,
+  DocState,
   HistoryManager,
 } from "./history";
 import { renderCanvas, SelectionTransform } from "./renderer";
@@ -28,6 +33,7 @@ import {
   InfiniteSketchSettings,
   Stroke,
   StrokePoint,
+  TextItem,
   ToolSlot,
   VecSketchDocument,
   Viewport,
@@ -52,10 +58,11 @@ type SelectionDragMode =
 
 export interface ControllerCallbacks {
   onDocumentChanged: () => void;
-  onSelectionChanged: (selectedCount: number) => void;
+  onSelectionChanged: (selectedCount: number, selectedText: TextItem | null) => void;
   onViewportChanged: (viewport: Viewport) => void;
   onHistoryChanged: (canUndo: boolean, canRedo: boolean) => void;
   onToolIndexShortcut: (index: number) => void;
+  onSelectModeShortcut: () => void;
   onShowToast?: (message: string) => void;
 }
 
@@ -88,7 +95,7 @@ export class CanvasController {
   // Continuous sweep eraser state
   private eraserCursor: { x: number; y: number; radius: number } | null = null;
   private eraserLastWorld: Point2D | null = null;
-  private eraserBeforeSnapshot: Stroke[] | null = null;
+  private eraserBeforeState: DocState | null = null;
   private eraserModified = false;
 
   // Selection transform / endpoint pull state
@@ -139,6 +146,7 @@ export class CanvasController {
       throw new Error("Failed to acquire 2D canvas context");
     }
     this.ctx = ctx;
+    if (!Array.isArray(doc.texts)) doc.texts = [];
     this.doc = doc;
     this.activeTool = initialTool;
     this.settings = settings;
@@ -187,7 +195,27 @@ export class CanvasController {
     window.removeEventListener("keyup", this.boundKeyUp);
   }
 
+  private getTexts(): TextItem[] {
+    if (!this.doc.texts) this.doc.texts = [];
+    return this.doc.texts;
+  }
+
+  private snapshotState(): DocState {
+    return cloneState({ strokes: this.doc.strokes, texts: this.getTexts() });
+  }
+
+  private emitSelection(): void {
+    const texts = this.getTexts();
+    let singleText: TextItem | null = null;
+    if (this.selectedIds.size === 1) {
+      const onlyId = Array.from(this.selectedIds)[0];
+      singleText = texts.find((t) => t.id === onlyId) ?? null;
+    }
+    this.callbacks.onSelectionChanged(this.selectedIds.size, singleText);
+  }
+
   setDocument(doc: VecSketchDocument): void {
+    if (!Array.isArray(doc.texts)) doc.texts = [];
     this.doc = doc;
     this.history.clear();
     this.selectedIds.clear();
@@ -195,7 +223,7 @@ export class CanvasController {
     this.selectionMode = "none";
     this.activeStroke = null;
     this.lassoPoints = [];
-    this.callbacks.onSelectionChanged(0);
+    this.emitSelection();
     this.callbacks.onHistoryChanged(false, false);
     this.callbacks.onViewportChanged(this.doc.viewport);
     this.requestRender();
@@ -280,6 +308,58 @@ export class CanvasController {
     };
   }
 
+  // ---- Text Box Creation & Editing ----
+
+  addTextAtCenter(rawText: string, color?: string): TextItem | null {
+    const trimmed = rawText.trim();
+    if (!trimmed) return null;
+    const before = this.snapshotState();
+    const vp = this.doc.viewport;
+    const fontSize = round2(Math.max(12, Math.min(72, 20 / vp.zoom)));
+    const defaultColor = this.doc.background.startsWith("dark") ? "#f3f4f6" : "#1e1f22";
+
+    const item: TextItem = {
+      id: generateId(),
+      x: round2(vp.x - fontSize * 2),
+      y: round2(vp.y - fontSize * 0.6),
+      text: trimmed,
+      color: color ?? defaultColor,
+      fontSize,
+      rotation: 0,
+      layer: 2,
+      bbox: [0, 0, 0, 0],
+    };
+    item.bbox = computeTextBBox(item);
+
+    this.getTexts().push(item);
+    this.history.push(createStateSnapshotCommand(before, this.snapshotState()));
+    this.selectedIds = new Set([item.id]);
+    this.emitSelection();
+    this.notifyChange();
+    this.requestRender();
+    return item;
+  }
+
+  updateTextContent(id: string, newText: string): void {
+    const trimmed = newText.trim();
+    const texts = this.getTexts();
+    const target = texts.find((t) => t.id === id);
+    if (!target) return;
+
+    const before = this.snapshotState();
+    if (!trimmed) {
+      this.doc.texts = texts.filter((t) => t.id !== id);
+      this.selectedIds.delete(id);
+    } else {
+      target.text = trimmed;
+      target.bbox = computeTextBBox(target);
+    }
+    this.history.push(createStateSnapshotCommand(before, this.snapshotState()));
+    this.emitSelection();
+    this.notifyChange();
+    this.requestRender();
+  }
+
   // ---- Pointer / Touch / Stylus Handling ----
 
   private onPointerDown(e: PointerEvent): void {
@@ -316,7 +396,7 @@ export class CanvasController {
         return;
       }
 
-      if (this.palmRejection) {
+      if (this.palmRejection && this.activeTool.kind !== "lasso") {
         this.isPanning = true;
         this.panLastScreen = pos;
         return;
@@ -340,7 +420,7 @@ export class CanvasController {
     const world = screenToWorld(pos.x, pos.y, this.doc.viewport, this.width, this.height);
 
     if (this.activeTool.kind === "eraser") {
-      this.eraserBeforeSnapshot = this.doc.strokes.map(cloneStroke);
+      this.eraserBeforeState = this.snapshotState();
       this.eraserModified = false;
       this.eraserLastWorld = world;
       this.applyEraserSweep(world, world);
@@ -356,7 +436,6 @@ export class CanvasController {
           return;
         }
       }
-      // Start new lasso (or 1-tap select if released quickly without dragging)
       this.clearSelection();
       this.lassoStartScreen = pos;
       this.lassoPoints = [world];
@@ -498,7 +577,7 @@ export class CanvasController {
         this.maxConcurrentTouches = 0;
       } else if (this.touches.size === 1) {
         this.pinchPrevCenter = null;
-        if (this.palmRejection) {
+        if (this.palmRejection && this.activeTool.kind !== "lasso") {
           const remaining = Array.from(this.touches.values())[0];
           this.isPanning = true;
           this.panLastScreen = { x: remaining.x, y: remaining.y };
@@ -517,13 +596,13 @@ export class CanvasController {
     if (this.activeTool.kind === "eraser") {
       this.eraserCursor = null;
       this.eraserLastWorld = null;
-      if (this.eraserModified && this.eraserBeforeSnapshot) {
+      if (this.eraserModified && this.eraserBeforeState) {
         this.history.push(
-          createSnapshotReplaceCommand(this.eraserBeforeSnapshot, this.doc.strokes)
+          createStateSnapshotCommand(this.eraserBeforeState, this.snapshotState())
         );
         this.notifyChange();
       }
-      this.eraserBeforeSnapshot = null;
+      this.eraserBeforeState = null;
       this.eraserModified = false;
       this.requestRender();
       return;
@@ -542,12 +621,30 @@ export class CanvasController {
         Math.hypot(pos.x - this.lassoStartScreen.x, pos.y - this.lassoStartScreen.y) < 10;
 
       if (isTap) {
-        // 1-tap select nearest stroke (great for quick endpoint pull!)
         const world = screenToWorld(pos.x, pos.y, this.doc.viewport, this.width, this.height);
-        const hit = findNearestStroke(this.doc.strokes, world.x, world.y, 16 / this.doc.viewport.zoom);
-        if (hit) {
-          this.selectedIds.add(hit.id);
-          this.callbacks.onSelectionChanged(1);
+        // Prioritize text boxes on 1-tap
+        const texts = this.getTexts();
+        let hitText: TextItem | null = null;
+        for (let i = texts.length - 1; i >= 0; i--) {
+          if (pointInBBox(world.x, world.y, texts[i].bbox, 8 / this.doc.viewport.zoom)) {
+            hitText = texts[i];
+            break;
+          }
+        }
+        if (hitText) {
+          this.selectedIds.add(hitText.id);
+          this.emitSelection();
+        } else {
+          const hit = findNearestStroke(
+            this.doc.strokes,
+            world.x,
+            world.y,
+            16 / this.doc.viewport.zoom
+          );
+          if (hit) {
+            this.selectedIds.add(hit.id);
+            this.emitSelection();
+          }
         }
       } else if (this.lassoPoints.length >= 3) {
         for (const s of this.doc.strokes) {
@@ -555,7 +652,14 @@ export class CanvasController {
             this.selectedIds.add(s.id);
           }
         }
-        this.callbacks.onSelectionChanged(this.selectedIds.size);
+        for (const t of this.getTexts()) {
+          const cx = (t.bbox[0] + t.bbox[2]) * 0.5;
+          const cy = (t.bbox[1] + t.bbox[3]) * 0.5;
+          if (pointInPolygon(cx, cy, this.lassoPoints)) {
+            this.selectedIds.add(t.id);
+          }
+        }
+        this.emitSelection();
       }
       this.lassoPoints = [];
       this.lassoStartScreen = null;
@@ -570,7 +674,6 @@ export class CanvasController {
       const finished = this.activeStroke;
       this.activeStroke = null;
 
-      // Ignore accidental tiny taps for Fill tool
       if (finished.tool === "fill" && simplified.length < 3) {
         this.requestRender();
         return;
@@ -604,7 +707,7 @@ export class CanvasController {
     this.lassoStartScreen = null;
     this.eraserCursor = null;
     this.eraserLastWorld = null;
-    this.eraserBeforeSnapshot = null;
+    this.eraserBeforeState = null;
     this.eraserModified = false;
     this.selectionMode = "none";
     this.selectionTransform = null;
@@ -621,15 +724,29 @@ export class CanvasController {
 
   // ---- Selection Handle Hit Testing & Transform Gestures ----
 
+  private getSelectedBBox() {
+    const bboxes = [
+      ...this.doc.strokes.filter((s) => this.selectedIds.has(s.id)).map((s) => s.bbox),
+      ...this.getTexts().filter((t) => this.selectedIds.has(t.id)).map((t) => t.bbox),
+    ];
+    return combineAllBBoxes(bboxes);
+  }
+
   private hitTestSelectionHandles(world: Point2D): SelectionDragMode {
-    const selected = this.doc.strokes.filter((s) => this.selectedIds.has(s.id));
-    if (selected.length === 0) return "none";
+    const selectedStrokes = this.doc.strokes.filter((s) => this.selectedIds.has(s.id));
+    const selectedTexts = this.getTexts().filter((t) => this.selectedIds.has(t.id));
+    if (selectedStrokes.length === 0 && selectedTexts.length === 0) return "none";
 
     const hitR = 20 / this.doc.viewport.zoom;
 
-    // 1. Single-stroke endpoint handles (highest priority!)
-    if (selected.length === 1 && selected[0].points.length >= 2) {
-      const pts = selected[0].points;
+    // 1. Single-stroke endpoint handles
+    if (
+      selectedStrokes.length === 1 &&
+      selectedTexts.length === 0 &&
+      selectedStrokes[0].tool !== "fill" &&
+      selectedStrokes[0].points.length >= 2
+    ) {
+      const pts = selectedStrokes[0].points;
       const sp = pts[0];
       const ep = pts[pts.length - 1];
       if (Math.hypot(world.x - ep[0], world.y - ep[1]) <= hitR) {
@@ -640,7 +757,7 @@ export class CanvasController {
       }
     }
 
-    const bbox = combineBBoxes(selected);
+    const bbox = this.getSelectedBBox();
     if (!bbox) return "none";
 
     const pad = 10 / this.doc.viewport.zoom;
@@ -681,18 +798,21 @@ export class CanvasController {
     this.selectionMode = mode;
     this.selectionDragStartWorld = world;
 
-    const selected = this.doc.strokes.filter((s) => this.selectedIds.has(s.id));
+    const selectedStrokes = this.doc.strokes.filter((s) => this.selectedIds.has(s.id));
     if (mode === "endpoint-start" || mode === "endpoint-end") {
-      this.endpointOrigStroke = selected[0] ? cloneStroke(selected[0]) : null;
+      this.endpointOrigStroke = selectedStrokes[0] ? cloneStroke(selectedStrokes[0]) : null;
       this.selectionTransform = null;
       return;
     }
 
-    const bbox = combineBBoxes(selected);
+    const bbox = this.getSelectedBBox();
     const pivotX = bbox ? (bbox[0] + bbox[2]) * 0.5 : world.x;
     const pivotY = bbox ? (bbox[1] + bbox[3]) * 0.5 : world.y;
     this.selectionPivot = { x: pivotX, y: pivotY };
-    this.selectionStartDist = Math.max(8 / this.doc.viewport.zoom, Math.hypot(world.x - pivotX, world.y - pivotY));
+    this.selectionStartDist = Math.max(
+      8 / this.doc.viewport.zoom,
+      Math.hypot(world.x - pivotX, world.y - pivotY)
+    );
     this.selectionStartAngle = Math.atan2(world.y - pivotY, world.x - pivotX);
     this.selectionTransform = {
       dx: 0,
@@ -771,9 +891,7 @@ export class CanvasController {
 
     if (!changed) return;
 
-    const before = this.doc.strokes
-      .filter((s) => this.selectedIds.has(s.id))
-      .map(cloneStroke);
+    const before = this.snapshotState();
 
     for (const s of this.doc.strokes) {
       if (!this.selectedIds.has(s.id)) continue;
@@ -792,14 +910,29 @@ export class CanvasController {
       if (xf.dx !== 0 || xf.dy !== 0) {
         s.points = s.points.map((p) => [round2(p[0] + xf.dx), round2(p[1] + xf.dy), p[2]]);
       }
-      s.bbox = computeBBox(s.points, s.width);
+      s.bbox = computeBBox(s.points, s.tool === "fill" ? 2 : s.width);
     }
 
-    const after = this.doc.strokes
-      .filter((s) => this.selectedIds.has(s.id))
-      .map(cloneStroke);
+    const cos = Math.cos(xf.rotation);
+    const sin = Math.sin(xf.rotation);
+    for (const t of this.getTexts()) {
+      if (!this.selectedIds.has(t.id)) continue;
+      if (xf.scale !== 1 || xf.rotation !== 0) {
+        const rx = (t.x - xf.pivotX) * xf.scale;
+        const ry = (t.y - xf.pivotY) * xf.scale;
+        t.x = round2(xf.pivotX + rx * cos - ry * sin);
+        t.y = round2(xf.pivotY + rx * sin + ry * cos);
+        t.fontSize = round2(Math.min(200, Math.max(8, t.fontSize * xf.scale)));
+        t.rotation = round2((t.rotation ?? 0) + xf.rotation);
+      }
+      if (xf.dx !== 0 || xf.dy !== 0) {
+        t.x = round2(t.x + xf.dx);
+        t.y = round2(t.y + xf.dy);
+      }
+      t.bbox = computeTextBBox(t);
+    }
 
-    this.history.push(createModifyStrokesCommand(before, after));
+    this.history.push(createStateSnapshotCommand(before, this.snapshotState()));
     this.notifyChange();
   }
 
@@ -952,18 +1085,12 @@ export class CanvasController {
       return;
     }
 
-    if (e.key >= "1" && e.key <= "6") {
+    if (e.key >= "1" && e.key <= "8") {
       this.callbacks.onToolIndexShortcut(parseInt(e.key, 10) - 1);
       return;
     }
-    if (e.key.toLowerCase() === "p") {
-      this.callbacks.onToolIndexShortcut(0);
-    } else if (e.key.toLowerCase() === "g") {
-      this.callbacks.onToolIndexShortcut(1);
-    } else if (e.key.toLowerCase() === "e") {
-      this.callbacks.onToolIndexShortcut(4);
-    } else if (e.key.toLowerCase() === "l") {
-      this.callbacks.onToolIndexShortcut(5);
+    if (e.key.toLowerCase() === "l" || e.key.toLowerCase() === "v") {
+      this.callbacks.onSelectModeShortcut();
     } else if (e.key === "0") {
       this.resetView();
     } else if (e.key.toLowerCase() === "f") {
@@ -1021,18 +1148,26 @@ export class CanvasController {
   // ---- Public Editing Actions ----
 
   undo(): void {
-    const next = this.history.undo(this.doc.strokes);
+    const next = this.history.undo({
+      strokes: this.doc.strokes,
+      texts: this.getTexts(),
+    });
     if (!next) return;
-    this.doc.strokes = next;
+    this.doc.strokes = next.strokes;
+    this.doc.texts = next.texts;
     this.clearSelection();
     this.notifyChange();
     this.requestRender();
   }
 
   redo(): void {
-    const next = this.history.redo(this.doc.strokes);
+    const next = this.history.redo({
+      strokes: this.doc.strokes,
+      texts: this.getTexts(),
+    });
     if (!next) return;
-    this.doc.strokes = next;
+    this.doc.strokes = next.strokes;
+    this.doc.texts = next.texts;
     this.clearSelection();
     this.notifyChange();
     this.requestRender();
@@ -1043,64 +1178,84 @@ export class CanvasController {
     this.selectedIds.clear();
     this.selectionTransform = null;
     this.selectionMode = "none";
-    this.callbacks.onSelectionChanged(0);
+    this.emitSelection();
     this.requestRender();
   }
 
   updateSelectedColor(color: string): void {
     if (this.selectedIds.size === 0) return;
-    const before = this.doc.strokes.filter((s) => this.selectedIds.has(s.id)).map(cloneStroke);
+    const before = this.snapshotState();
     for (const s of this.doc.strokes) {
-      if (this.selectedIds.has(s.id)) {
-        s.color = color;
-      }
+      if (this.selectedIds.has(s.id)) s.color = color;
     }
-    const after = this.doc.strokes.filter((s) => this.selectedIds.has(s.id)).map(cloneStroke);
-    this.history.push(createModifyStrokesCommand(before, after));
+    for (const t of this.getTexts()) {
+      if (this.selectedIds.has(t.id)) t.color = color;
+    }
+    this.history.push(createStateSnapshotCommand(before, this.snapshotState()));
     this.notifyChange();
     this.requestRender();
   }
 
   scaleSelectedWidth(factor: number): void {
     if (this.selectedIds.size === 0) return;
-    const before = this.doc.strokes.filter((s) => this.selectedIds.has(s.id)).map(cloneStroke);
+    const before = this.snapshotState();
     for (const s of this.doc.strokes) {
       if (this.selectedIds.has(s.id)) {
         s.width = round2(Math.min(80, Math.max(0.5, s.width * factor)));
         s.bbox = computeBBox(s.points, s.width);
       }
     }
-    const after = this.doc.strokes.filter((s) => this.selectedIds.has(s.id)).map(cloneStroke);
-    this.history.push(createModifyStrokesCommand(before, after));
+    for (const t of this.getTexts()) {
+      if (this.selectedIds.has(t.id)) {
+        t.fontSize = round2(Math.min(180, Math.max(8, t.fontSize * factor)));
+        t.bbox = computeTextBBox(t);
+      }
+    }
+    this.history.push(createStateSnapshotCommand(before, this.snapshotState()));
     this.notifyChange();
     this.requestRender();
   }
 
   duplicateSelected(): void {
     if (this.selectedIds.size === 0) return;
+    const before = this.snapshotState();
     const offset = 24 / this.doc.viewport.zoom;
-    const copies: Stroke[] = [];
-    for (const s of this.doc.strokes) {
+    const newIds = new Set<string>();
+
+    for (const s of [...this.doc.strokes]) {
       if (!this.selectedIds.has(s.id)) continue;
       const c = cloneStroke(s);
       c.id = generateId();
       c.points = c.points.map((p) => [round2(p[0] + offset), round2(p[1] + offset), p[2]]);
-      c.bbox = computeBBox(c.points, c.width);
-      copies.push(c);
+      c.bbox = computeBBox(c.points, c.tool === "fill" ? 2 : c.width);
+      this.doc.strokes.push(c);
+      newIds.add(c.id);
     }
-    this.doc.strokes.push(...copies);
-    this.history.push(createAddStrokesCommand(copies));
-    this.selectedIds = new Set(copies.map((c) => c.id));
-    this.callbacks.onSelectionChanged(this.selectedIds.size);
+
+    for (const t of [...this.getTexts()]) {
+      if (!this.selectedIds.has(t.id)) continue;
+      const c = cloneText(t);
+      c.id = generateId();
+      c.x = round2(c.x + offset);
+      c.y = round2(c.y + offset);
+      c.bbox = computeTextBBox(c);
+      this.getTexts().push(c);
+      newIds.add(c.id);
+    }
+
+    this.history.push(createStateSnapshotCommand(before, this.snapshotState()));
+    this.selectedIds = newIds;
+    this.emitSelection();
     this.notifyChange();
     this.requestRender();
   }
 
   deleteSelected(): void {
     if (this.selectedIds.size === 0) return;
-    const removed = this.doc.strokes.filter((s) => this.selectedIds.has(s.id));
+    const before = this.snapshotState();
     this.doc.strokes = this.doc.strokes.filter((s) => !this.selectedIds.has(s.id));
-    this.history.push(createRemoveStrokesCommand(removed));
+    this.doc.texts = this.getTexts().filter((t) => !this.selectedIds.has(t.id));
+    this.history.push(createStateSnapshotCommand(before, this.snapshotState()));
     this.clearSelection();
     this.notifyChange();
     this.requestRender();
@@ -1108,18 +1263,27 @@ export class CanvasController {
 
   bringSelectedToFront(): void {
     if (this.selectedIds.size === 0) return;
-    const before = this.doc.strokes.map(cloneStroke);
+    const before = this.snapshotState();
     const others = this.doc.strokes.filter((s) => !this.selectedIds.has(s.id));
     const selected = this.doc.strokes.filter((s) => this.selectedIds.has(s.id));
-    const maxOtherLayer = others.reduce((m, s) => Math.max(m, getStrokeLayer(s)), 1);
-    const allAlreadyTop = selected.every((s) => getStrokeLayer(s) >= maxOtherLayer);
-    const targetLayer = allAlreadyTop ? maxOtherLayer + 1 : maxOtherLayer;
+    const otherTexts = this.getTexts().filter((t) => !this.selectedIds.has(t.id));
+    const selectedTexts = this.getTexts().filter((t) => this.selectedIds.has(t.id));
 
-    for (const s of selected) {
-      s.layer = targetLayer;
-    }
+    let maxOtherLayer = 1;
+    for (const s of others) maxOtherLayer = Math.max(maxOtherLayer, getStrokeLayer(s));
+    for (const t of otherTexts) maxOtherLayer = Math.max(maxOtherLayer, t.layer ?? 1);
+
+    const allTop =
+      selected.every((s) => getStrokeLayer(s) >= maxOtherLayer) &&
+      selectedTexts.every((t) => (t.layer ?? 1) >= maxOtherLayer);
+    const targetLayer = allTop ? maxOtherLayer + 1 : maxOtherLayer;
+
+    for (const s of selected) s.layer = targetLayer;
+    for (const t of selectedTexts) t.layer = targetLayer;
+
     this.doc.strokes = [...others, ...selected];
-    this.history.push(createSnapshotReplaceCommand(before, this.doc.strokes));
+    this.doc.texts = [...otherTexts, ...selectedTexts];
+    this.history.push(createStateSnapshotCommand(before, this.snapshotState()));
     this.notifyChange();
     this.requestRender();
     this.callbacks.onShowToast?.("上の層（前面）へ移動");
@@ -1127,18 +1291,27 @@ export class CanvasController {
 
   sendSelectedToBack(): void {
     if (this.selectedIds.size === 0) return;
-    const before = this.doc.strokes.map(cloneStroke);
+    const before = this.snapshotState();
     const others = this.doc.strokes.filter((s) => !this.selectedIds.has(s.id));
     const selected = this.doc.strokes.filter((s) => this.selectedIds.has(s.id));
-    const minOtherLayer = others.reduce((m, s) => Math.min(m, getStrokeLayer(s)), 0);
-    const allAlreadyBottom = selected.every((s) => getStrokeLayer(s) <= minOtherLayer);
-    const targetLayer = allAlreadyBottom ? minOtherLayer - 1 : minOtherLayer;
+    const otherTexts = this.getTexts().filter((t) => !this.selectedIds.has(t.id));
+    const selectedTexts = this.getTexts().filter((t) => this.selectedIds.has(t.id));
 
-    for (const s of selected) {
-      s.layer = targetLayer;
-    }
+    let minOtherLayer = 0;
+    for (const s of others) minOtherLayer = Math.min(minOtherLayer, getStrokeLayer(s));
+    for (const t of otherTexts) minOtherLayer = Math.min(minOtherLayer, t.layer ?? 1);
+
+    const allBottom =
+      selected.every((s) => getStrokeLayer(s) <= minOtherLayer) &&
+      selectedTexts.every((t) => (t.layer ?? 1) <= minOtherLayer);
+    const targetLayer = allBottom ? minOtherLayer - 1 : minOtherLayer;
+
+    for (const s of selected) s.layer = targetLayer;
+    for (const t of selectedTexts) t.layer = targetLayer;
+
     this.doc.strokes = [...selected, ...others];
-    this.history.push(createSnapshotReplaceCommand(before, this.doc.strokes));
+    this.doc.texts = [...selectedTexts, ...otherTexts];
+    this.history.push(createStateSnapshotCommand(before, this.snapshotState()));
     this.notifyChange();
     this.requestRender();
     this.callbacks.onShowToast?.("下の層（背面）へ移動");
@@ -1157,7 +1330,10 @@ export class CanvasController {
   }
 
   fitToContent(): void {
-    const bbox = combineBBoxes(this.doc.strokes);
+    const bbox = combineAllBBoxes([
+      ...this.doc.strokes.map((s) => s.bbox),
+      ...this.getTexts().map((t) => t.bbox),
+    ]);
     if (!bbox) {
       this.resetView();
       return;

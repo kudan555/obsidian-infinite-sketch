@@ -1,8 +1,13 @@
-import { Stroke } from "./types";
+import { Stroke, TextItem } from "./types";
+
+export interface DocState {
+  strokes: Stroke[];
+  texts: TextItem[];
+}
 
 export interface HistoryCommand {
-  undo(strokes: Stroke[]): Stroke[];
-  redo(strokes: Stroke[]): Stroke[];
+  undo(state: DocState): DocState;
+  redo(state: DocState): DocState;
 }
 
 export class HistoryManager {
@@ -26,18 +31,18 @@ export class HistoryManager {
     return this.redoStack.length > 0;
   }
 
-  undo(strokes: Stroke[]): Stroke[] | null {
+  undo(state: DocState): DocState | null {
     const cmd = this.undoStack.pop();
     if (!cmd) return null;
     this.redoStack.push(cmd);
-    return cmd.undo(strokes);
+    return cmd.undo(state);
   }
 
-  redo(strokes: Stroke[]): Stroke[] | null {
+  redo(state: DocState): DocState | null {
     const cmd = this.redoStack.pop();
     if (!cmd) return null;
     this.undoStack.push(cmd);
-    return cmd.redo(strokes);
+    return cmd.redo(state);
   }
 
   clear(): void {
@@ -54,21 +59,26 @@ export function cloneStroke(s: Stroke): Stroke {
   };
 }
 
+export function cloneText(t: TextItem): TextItem {
+  return {
+    ...t,
+    bbox: [t.bbox[0], t.bbox[1], t.bbox[2], t.bbox[3]],
+  };
+}
+
+export function cloneState(state: DocState): DocState {
+  return {
+    strokes: state.strokes.map(cloneStroke),
+    texts: state.texts.map(cloneText),
+  };
+}
+
 export function createAddStrokesCommand(added: Stroke[]): HistoryCommand {
   const ids = new Set(added.map((s) => s.id));
   const snapshots = added.map(cloneStroke);
   return {
-    undo: (strokes) => strokes.filter((s) => !ids.has(s.id)),
-    redo: (strokes) => [...strokes, ...snapshots.map(cloneStroke)],
-  };
-}
-
-export function createRemoveStrokesCommand(removed: Stroke[]): HistoryCommand {
-  const ids = new Set(removed.map((s) => s.id));
-  const snapshots = removed.map(cloneStroke);
-  return {
-    undo: (strokes) => [...strokes, ...snapshots.map(cloneStroke)],
-    redo: (strokes) => strokes.filter((s) => !ids.has(s.id)),
+    undo: (st) => ({ ...st, strokes: st.strokes.filter((s) => !ids.has(s.id)) }),
+    redo: (st) => ({ ...st, strokes: [...st.strokes, ...snapshots.map(cloneStroke)] }),
   };
 }
 
@@ -79,22 +89,29 @@ export function createModifyStrokesCommand(
   const beforeMap = new Map(before.map((s) => [s.id, cloneStroke(s)]));
   const afterMap = new Map(after.map((s) => [s.id, cloneStroke(s)]));
   return {
-    undo: (strokes) =>
-      strokes.map((s) => (beforeMap.has(s.id) ? cloneStroke(beforeMap.get(s.id)!) : s)),
-    redo: (strokes) =>
-      strokes.map((s) => (afterMap.has(s.id) ? cloneStroke(afterMap.get(s.id)!) : s)),
+    undo: (st) => ({
+      ...st,
+      strokes: st.strokes.map((s) =>
+        beforeMap.has(s.id) ? cloneStroke(beforeMap.get(s.id)!) : s
+      ),
+    }),
+    redo: (st) => ({
+      ...st,
+      strokes: st.strokes.map((s) =>
+        afterMap.has(s.id) ? cloneStroke(afterMap.get(s.id)!) : s
+      ),
+    }),
   };
 }
 
-/** Used by slice eraser: replaces original strokes with split remaining pieces. */
-export function createSnapshotReplaceCommand(
-  beforeAll: Stroke[],
-  afterAll: Stroke[]
+export function createStateSnapshotCommand(
+  before: DocState,
+  after: DocState
 ): HistoryCommand {
-  const beforeSnap = beforeAll.map(cloneStroke);
-  const afterSnap = afterAll.map(cloneStroke);
+  const b = cloneState(before);
+  const a = cloneState(after);
   return {
-    undo: () => beforeSnap.map(cloneStroke),
-    redo: () => afterSnap.map(cloneStroke),
+    undo: () => cloneState(b),
+    redo: () => cloneState(a),
   };
 }
