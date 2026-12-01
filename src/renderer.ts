@@ -2,14 +2,15 @@ import {
   bboxesOverlap,
   combineAllBBoxes,
   combineBBoxes,
-  formatDisplayText,
   getVisibleWorldBBox,
   Point2D,
+  wrapTextLines,
 } from "./geometry";
 import {
   BackgroundStyle,
   extractLinkTarget,
   getStrokeLayer,
+  ImageItem,
   Stroke,
   TextItem,
   VecSketchDocument,
@@ -30,6 +31,8 @@ export interface RenderOverlayState {
   selectionTransform: SelectionTransform | null;
   lassoPoints: Point2D[];
   eraserCursor: { x: number; y: number; radius: number } | null;
+  textBoxDraft: { x0: number; y0: number; x1: number; y1: number } | null;
+  getImageElement: (path: string) => HTMLImageElement | null;
 }
 
 const BG_COLORS: Record<BackgroundStyle, { bg: string; line: string }> = {
@@ -78,15 +81,19 @@ export function renderCanvas(
   // 4. Draw subtle origin crosshair
   drawOriginMarker(ctx, vp.zoom, doc.background.startsWith("dark"));
 
-  // 5. Render unselected visible strokes & texts sorted by layer
+  // 5. Render unselected visible strokes, images & texts sorted by layer
   const strokes = doc.strokes;
   const texts = doc.texts ?? [];
+  const images = doc.images ?? [];
   const hasSelection = overlay.selectedIds.size > 0;
   const xf = overlay.selectionTransform;
   const activeIsBgFill =
     overlay.activeStroke !== null && getStrokeLayer(overlay.activeStroke) <= 0;
 
-  type DrawEntry = { kind: "stroke"; item: Stroke } | { kind: "text"; item: TextItem };
+  type DrawEntry =
+    | { kind: "stroke"; item: Stroke }
+    | { kind: "text"; item: TextItem }
+    | { kind: "image"; item: ImageItem };
   const layerBuckets = new Map<number, DrawEntry[]>();
 
   const pushEntry = (layer: number, entry: DrawEntry) => {
@@ -98,6 +105,12 @@ export function renderCanvas(
     bucket.push(entry);
   };
 
+  for (let i = 0; i < images.length; i++) {
+    const img = images[i];
+    if (hasSelection && overlay.selectedIds.has(img.id)) continue;
+    if (!bboxesOverlap(img.bbox, visibleBBox)) continue;
+    pushEntry(img.layer ?? 0, { kind: "image", item: img });
+  }
   for (let i = 0; i < strokes.length; i++) {
     const s = strokes[i];
     if (hasSelection && overlay.selectedIds.has(s.id)) continue;
@@ -113,12 +126,17 @@ export function renderCanvas(
 
   const sortedLayers = Array.from(layerBuckets.keys()).sort((a, b) => a - b);
 
+  const renderEntry = (entry: DrawEntry) => {
+    if (entry.kind === "stroke") drawStroke(ctx, entry.item);
+    else if (entry.kind === "text") drawTextItem(ctx, entry.item);
+    else drawImageItem(ctx, entry.item, overlay.getImageElement);
+  };
+
   // Draw background layers (layer <= 0)
   for (const l of sortedLayers) {
     if (l > 0) break;
     for (const entry of layerBuckets.get(l)!) {
-      if (entry.kind === "stroke") drawStroke(ctx, entry.item);
-      else drawTextItem(ctx, entry.item);
+      renderEntry(entry);
     }
   }
 
@@ -131,12 +149,11 @@ export function renderCanvas(
   for (const l of sortedLayers) {
     if (l <= 0) continue;
     for (const entry of layerBuckets.get(l)!) {
-      if (entry.kind === "stroke") drawStroke(ctx, entry.item);
-      else drawTextItem(ctx, entry.item);
+      renderEntry(entry);
     }
   }
 
-  // 6. Render selected strokes & texts in a single transformed group
+  // 6. Render selected strokes, images & texts in a single transformed group
   if (hasSelection) {
     ctx.save();
     if (xf) {
@@ -150,8 +167,15 @@ export function renderCanvas(
     }
     const selectedStrokes: Stroke[] = [];
     const selectedTexts: TextItem[] = [];
+    const selectedImages: ImageItem[] = [];
     const selEntries: { layer: number; entry: DrawEntry }[] = [];
 
+    for (let i = 0; i < images.length; i++) {
+      const img = images[i];
+      if (!overlay.selectedIds.has(img.id)) continue;
+      selectedImages.push(img);
+      selEntries.push({ layer: img.layer ?? 0, entry: { kind: "image", item: img } });
+    }
     for (let i = 0; i < strokes.length; i++) {
       const s = strokes[i];
       if (!overlay.selectedIds.has(s.id)) continue;
@@ -166,13 +190,13 @@ export function renderCanvas(
     }
     selEntries.sort((a, b) => a.layer - b.layer);
     for (const e of selEntries) {
-      if (e.entry.kind === "stroke") drawStroke(ctx, e.entry.item);
-      else drawTextItem(ctx, e.entry.item);
+      renderEntry(e.entry);
     }
 
     const selBox = combineAllBBoxes([
       ...selectedStrokes.map((s) => s.bbox),
       ...selectedTexts.map((t) => t.bbox),
+      ...selectedImages.map((im) => im.bbox),
     ]);
     if (selBox) {
       const invScale = 1 / (vp.zoom * (xf ? Math.max(0.05, xf.scale) : 1));
@@ -190,7 +214,6 @@ export function renderCanvas(
       ctx.strokeRect(rx, ry, rw, rh);
       ctx.setLineDash([]);
 
-      // 4 Corner resize handles
       const hr = 6.5 * invScale;
       const corners: [number, number][] = [
         [rx, ry],
@@ -208,7 +231,6 @@ export function renderCanvas(
         ctx.stroke();
       }
 
-      // Top center rotation handle
       const rotX = rx + rw / 2;
       const rotStemY = ry - 24 * invScale;
       ctx.beginPath();
@@ -224,10 +246,10 @@ export function renderCanvas(
       ctx.lineWidth = 1.5 * invScale;
       ctx.stroke();
 
-      // Single-stroke endpoint pull handles (only when 1 non-fill stroke and 0 texts selected)
       if (
         selectedStrokes.length === 1 &&
         selectedTexts.length === 0 &&
+        selectedImages.length === 0 &&
         selectedStrokes[0].tool !== "fill" &&
         selectedStrokes[0].points.length >= 2
       ) {
@@ -252,6 +274,23 @@ export function renderCanvas(
   // 7. Active in-progress non-fill stroke (rendered on top)
   if (overlay.activeStroke && !activeIsBgFill) {
     drawStroke(ctx, overlay.activeStroke);
+  }
+
+  // 7b. PowerPoint-style Text Box drag draft rectangle
+  if (overlay.textBoxDraft) {
+    const d = overlay.textBoxDraft;
+    const rx = Math.min(d.x0, d.x1);
+    const ry = Math.min(d.y0, d.y1);
+    const rw = Math.abs(d.x1 - d.x0);
+    const rh = Math.abs(d.y1 - d.y0);
+    ctx.save();
+    ctx.fillStyle = "rgba(59, 130, 246, 0.08)";
+    ctx.fillRect(rx, ry, rw, rh);
+    ctx.strokeStyle = "#2563eb";
+    ctx.lineWidth = 1.5 / vp.zoom;
+    ctx.setLineDash([5 / vp.zoom, 4 / vp.zoom]);
+    ctx.strokeRect(rx, ry, rw, rh);
+    ctx.restore();
   }
 
   // 8. Lasso path
@@ -480,8 +519,7 @@ function drawStroke(ctx: CanvasRenderingContext2D, stroke: Stroke): void {
 }
 
 function drawTextItem(ctx: CanvasRenderingContext2D, item: TextItem): void {
-  const display = formatDisplayText(item.text);
-  const lines = display.split("\n");
+  const lines = wrapTextLines(item.text, item.fontSize, item.width);
   const isLink = extractLinkTarget(item.text) !== null;
   const lineH = item.fontSize * 1.35;
 
@@ -507,6 +545,33 @@ function drawTextItem(ctx: CanvasRenderingContext2D, item: TextItem): void {
       ctx.lineTo(m.width, y + item.fontSize * 1.08);
       ctx.stroke();
     }
+  }
+  ctx.restore();
+}
+
+function drawImageItem(
+  ctx: CanvasRenderingContext2D,
+  item: ImageItem,
+  getImageElement: (path: string) => HTMLImageElement | null
+): void {
+  ctx.save();
+  const cx = item.x + item.width * 0.5;
+  const cy = item.y + item.height * 0.5;
+  if (item.rotation) {
+    ctx.translate(cx, cy);
+    ctx.rotate(item.rotation);
+    ctx.translate(-cx, -cy);
+  }
+
+  const img = getImageElement(item.path);
+  if (img && img.complete && img.naturalWidth > 0) {
+    ctx.drawImage(img, item.x, item.y, item.width, item.height);
+  } else {
+    ctx.fillStyle = "rgba(148, 163, 184, 0.22)";
+    ctx.fillRect(item.x, item.y, item.width, item.height);
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.6)";
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(item.x, item.y, item.width, item.height);
   }
   ctx.restore();
 }

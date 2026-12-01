@@ -1,8 +1,9 @@
-import { Stroke, TextItem } from "./types";
+import { ImageItem, Stroke, TextItem } from "./types";
 
 export interface DocState {
   strokes: Stroke[];
   texts: TextItem[];
+  images: ImageItem[];
 }
 
 export interface HistoryCommand {
@@ -66,10 +67,18 @@ export function cloneText(t: TextItem): TextItem {
   };
 }
 
+export function cloneImage(img: ImageItem): ImageItem {
+  return {
+    ...img,
+    bbox: [img.bbox[0], img.bbox[1], img.bbox[2], img.bbox[3]],
+  };
+}
+
 export function cloneState(state: DocState): DocState {
   return {
     strokes: state.strokes.map(cloneStroke),
     texts: state.texts.map(cloneText),
+    images: state.images.map(cloneImage),
   };
 }
 

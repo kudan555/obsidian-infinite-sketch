@@ -5,6 +5,7 @@ import {
   extractLinkTarget,
   generateId,
   PenPreset,
+  ShapeType,
   TextItem,
   ToolSlot,
   Viewport,
@@ -21,8 +22,9 @@ export interface SketchUICallbacks {
   onFitView: () => void;
   onResetRotation: () => void;
   onExportSVG: () => void;
-  onAddText: (text: string) => void;
+  onAddTextAt: (text: string, x: number, y: number, width?: number) => void;
   onEditText: (id: string, text: string) => void;
+  onPickImageFile: (file: File) => void;
   onOpenLink: (link: { type: "wikilink" | "url"; target: string }) => void;
   onSelectionColor: (color: string) => void;
   onSelectionWidthScale: (factor: number) => void;
@@ -33,14 +35,20 @@ export interface SketchUICallbacks {
   onSelectionClear: () => void;
 }
 
-const TOOL_ICONS: Record<ToolSlot["kind"], string> = {
+const TOOL_ICONS: Record<string, string> = {
   pen: "pen-tool",
   pencil: "pencil",
   marker: "highlighter",
   fill: "paint-bucket",
   eraser: "eraser",
   lasso: "lasso",
+  text: "type",
+  rect: "square",
+  ellipse: "circle",
+  line: "minus",
 };
+
+type TopBarMode = "wheel" | "lasso" | "text" | ShapeType;
 
 const LASSO_VIRTUAL_SLOT: ToolSlot = {
   id: "top-lasso",
@@ -70,7 +78,8 @@ export class SketchOverlayUI {
   private slots: ToolSlot[];
   private presets: PenPreset[];
   private activeIndex = 0;
-  private isSelectMode = false;
+  private topMode: TopBarMode = "wheel";
+  private lastShape: ShapeType = "rect";
   private callbacks: SketchUICallbacks;
   private wheelSide: "left" | "right";
 
@@ -90,6 +99,10 @@ export class SketchOverlayUI {
   private undoBtn!: HTMLButtonElement;
   private redoBtn!: HTMLButtonElement;
   private selectBtn!: HTMLButtonElement;
+  private textBtn!: HTMLButtonElement;
+  private shapeBtn!: HTMLButtonElement;
+  private shapeMenuEl!: HTMLElement;
+  private shapeMenuOpen = false;
   private palmBtn!: HTMLButtonElement;
   private bgBtn!: HTMLButtonElement;
   private zoomBtn!: HTMLButtonElement;
@@ -100,7 +113,7 @@ export class SketchOverlayUI {
   private selectionPaletteEl!: HTMLElement;
   private selectionColorDotEl!: HTMLElement;
   private selectionPaletteOpen = false;
-  private selectionColorHex = "#3b82f6";
+  private selectionColorHex = "#3d7ec2";
   private editTextBtn!: HTMLButtonElement;
   private openLinkBtn!: HTMLButtonElement;
   private currentSelectedText: TextItem | null = null;
@@ -108,6 +121,7 @@ export class SketchOverlayUI {
   private textModalEl!: HTMLElement;
   private textAreaEl!: HTMLTextAreaElement;
   private editingTextId: string | null = null;
+  private pendingTextPos: { x: number; y: number; width?: number } | null = null;
 
   private toastEl!: HTMLElement;
   private toastTimer: number | null = null;
@@ -139,41 +153,65 @@ export class SketchOverlayUI {
   }
 
   getActiveSlot(): ToolSlot {
-    if (this.isSelectMode) return LASSO_VIRTUAL_SLOT;
-    return this.slots[this.activeIndex];
+    if (this.topMode === "lasso") return LASSO_VIRTUAL_SLOT;
+    const base = this.slots[this.activeIndex];
+    if (this.topMode === "text") {
+      return { ...base, id: "top-text", kind: "text", label: "テキスト" };
+    }
+    if (this.topMode === "rect" || this.topMode === "ellipse" || this.topMode === "line") {
+      return {
+        ...base,
+        id: `top-${this.topMode}`,
+        kind: this.topMode,
+        label: this.topMode === "rect" ? "四角" : this.topMode === "ellipse" ? "丸" : "直線",
+      };
+    }
+    return base;
+  }
+
+  private setTopMode(mode: TopBarMode): void {
+    this.topMode = mode;
+    this.selectBtn.toggleClass("is-active", mode === "lasso");
+    this.textBtn.toggleClass("is-active", mode === "text");
+    this.shapeBtn.toggleClass(
+      "is-active",
+      mode === "rect" || mode === "ellipse" || mode === "line"
+    );
+    if (mode !== "wheel") {
+      this.toggleInspector(false);
+    }
+    this.shapeMenuOpen = false;
+    this.shapeMenuEl?.addClass("is-hidden");
+    this.refreshWheelState();
+    this.callbacks.onSelectTool(this.getActiveSlot());
   }
 
   selectToolByIndex(index: number): void {
     if (index < 0 || index >= this.slots.length) return;
-    if (!this.isSelectMode && this.activeIndex === index) {
+    if (this.topMode === "wheel" && this.activeIndex === index) {
       this.toggleInspector();
       return;
     }
-    this.isSelectMode = false;
-    this.selectBtn.removeClass("is-active");
     this.activeIndex = index;
-    this.refreshWheelState();
+    this.setTopMode("wheel");
     this.rebuildInspectorBody();
-    this.callbacks.onSelectTool(this.slots[this.activeIndex]);
   }
 
   enterSelectMode(): void {
-    this.isSelectMode = true;
-    this.selectBtn.addClass("is-active");
-    this.toggleInspector(false);
-    this.refreshWheelState();
-    this.callbacks.onSelectTool(LASSO_VIRTUAL_SLOT);
+    this.setTopMode("lasso");
   }
 
   toggleSelectMode(): void {
-    if (this.isSelectMode) {
-      this.isSelectMode = false;
-      this.selectBtn.removeClass("is-active");
-      this.refreshWheelState();
-      this.callbacks.onSelectTool(this.slots[this.activeIndex]);
+    if (this.topMode === "lasso") {
+      this.setTopMode("wheel");
     } else {
-      this.enterSelectMode();
+      this.setTopMode("lasso");
     }
+  }
+
+  openTextModalAt(x: number, y: number, width?: number): void {
+    this.pendingTextPos = { x, y, width };
+    this.openTextModal(null, "");
   }
 
   updateHistoryState(canUndo: boolean, canRedo: boolean): void {
@@ -262,14 +300,74 @@ export class SketchOverlayUI {
     this.selectBtn.createSpan({ text: "選択" });
     this.selectBtn.addEventListener("click", () => this.toggleSelectMode());
 
-    // Add Text button
-    const textBtn = leftGroup.createEl("button", {
-      cls: "isketch-pill-btn",
-      attr: { "aria-label": "テキスト / [[リンク]] を追加" },
+    // PowerPoint-style Text Box drag mode
+    this.textBtn = leftGroup.createEl("button", {
+      cls: "isketch-icon-btn",
+      attr: { "aria-label": "テキストボックス（ドラッグで枠を描く）" },
     });
-    const txtIc = textBtn.createSpan({ cls: "isketch-btn-icon" });
-    setIcon(txtIc, "type");
-    textBtn.addEventListener("click", () => this.openTextModal(null, ""));
+    setIcon(this.textBtn, "type");
+    this.textBtn.addEventListener("click", () => {
+      if (this.topMode === "text") {
+        this.setTopMode("wheel");
+      } else {
+        this.setTopMode("text");
+        this.showToast("ドラッグでテキスト枠を描いてください");
+      }
+    });
+
+    // Shape tool dropdown (Rect / Ellipse / Line)
+    this.shapeBtn = leftGroup.createEl("button", {
+      cls: "isketch-icon-btn",
+      attr: { "aria-label": "図形（四角・丸・直線）" },
+    });
+    setIcon(this.shapeBtn, "shapes");
+    this.shapeBtn.addEventListener("click", () => {
+      this.shapeMenuOpen = !this.shapeMenuOpen;
+      this.shapeMenuEl.toggleClass("is-hidden", !this.shapeMenuOpen);
+    });
+
+    // Image insert button (works on mobile too; Ctrl+V also works on PC)
+    const imgBtn = leftGroup.createEl("button", {
+      cls: "isketch-icon-btn",
+      attr: { "aria-label": "画像を挿入（PCはCtrl+Vでも可）" },
+    });
+    setIcon(imgBtn, "image-plus");
+    const fileInput = this.container.createEl("input", {
+      type: "file",
+      cls: "is-hidden",
+      attr: { accept: "image/*" },
+    });
+    fileInput.addEventListener("change", () => {
+      const f = fileInput.files?.[0];
+      if (f) this.callbacks.onPickImageFile(f);
+      fileInput.value = "";
+    });
+    imgBtn.addEventListener("click", () => fileInput.click());
+
+    // Shape picker popover right under topbar
+    this.shapeMenuEl = this.container.createDiv({
+      cls: "isketch-shape-menu is-hidden",
+    });
+    blockSidebarSwipe(this.shapeMenuEl);
+    const shapes: { kind: ShapeType; icon: string; label: string }[] = [
+      { kind: "rect", icon: "square", label: "四角" },
+      { kind: "ellipse", icon: "circle", label: "丸" },
+      { kind: "line", icon: "minus", label: "直線" },
+    ];
+    for (const sh of shapes) {
+      const b = this.shapeMenuEl.createEl("button", {
+        cls: "isketch-action-btn",
+        attr: { "aria-label": sh.label },
+      });
+      const ic = b.createSpan({ cls: "isketch-btn-icon" });
+      setIcon(ic, sh.icon);
+      b.createSpan({ text: sh.label });
+      b.addEventListener("click", () => {
+        this.lastShape = sh.kind;
+        this.setTopMode(sh.kind);
+        this.showToast(`${sh.label}モード（ドラッグで描画）`);
+      });
+    }
 
     const rightGroup = bar.createDiv({ cls: "isketch-bar-group" });
     blockSidebarSwipe(rightGroup);
@@ -343,8 +441,8 @@ export class SketchOverlayUI {
     });
     this.centerDotEl = hub.createDiv({ cls: "isketch-wheel-hub-dot" });
     hub.addEventListener("click", () => {
-      if (this.isSelectMode) {
-        this.toggleSelectMode();
+      if (this.topMode !== "wheel") {
+        this.setTopMode("wheel");
       }
       this.toggleInspector();
     });
@@ -436,7 +534,7 @@ export class SketchOverlayUI {
     const active = this.slots[this.activeIndex];
     this.slotButtons.forEach((btn, i) => {
       const slot = this.slots[i];
-      btn.toggleClass("is-selected", !this.isSelectMode && i === this.activeIndex);
+      btn.toggleClass("is-selected", this.topMode === "wheel" && i === this.activeIndex);
       const swatch = btn.querySelector(".isketch-wheel-slot-swatch") as HTMLElement | null;
       if (swatch) {
         swatch.style.backgroundColor = slot.color;
@@ -867,12 +965,14 @@ export class SketchOverlayUI {
   private submitTextModal(): void {
     const val = this.textAreaEl.value;
     const editId = this.editingTextId;
+    const pos = this.pendingTextPos;
+    this.pendingTextPos = null;
     this.closeTextModal();
     if (editId) {
       this.callbacks.onEditText(editId, val);
-    } else if (val.trim()) {
+    } else if (val.trim() && pos) {
       this.enterSelectMode();
-      this.callbacks.onAddText(val);
+      this.callbacks.onAddTextAt(val, pos.x, pos.y, pos.width);
     }
   }
 }

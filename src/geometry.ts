@@ -1,4 +1,14 @@
-import { BBox, generateId, getStrokeLayer, Stroke, StrokePoint, TextItem, Viewport } from "./types";
+import {
+  BBox,
+  generateId,
+  getStrokeLayer,
+  ImageItem,
+  ShapeType,
+  Stroke,
+  StrokePoint,
+  TextItem,
+  Viewport,
+} from "./types";
 
 export interface Point2D {
   x: number;
@@ -449,20 +459,53 @@ export function formatDisplayText(raw: string): string {
   return raw.replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, "$2").replace(/\[\[([^\]]+)\]\]/g, "$1");
 }
 
+/** Wrap text lines into maxWidth (world units) using character width estimation. */
+export function wrapTextLines(raw: string, fontSize: number, maxWidth?: number): string[] {
+  const display = formatDisplayText(raw);
+  const paragraphs = display.split("\n");
+  if (!maxWidth || maxWidth < fontSize * 2) {
+    return paragraphs;
+  }
+  const out: string[] = [];
+  for (const para of paragraphs) {
+    if (para.length === 0) {
+      out.push("");
+      continue;
+    }
+    let current = "";
+    let curW = 0;
+    for (let i = 0; i < para.length; i++) {
+      const ch = para[i];
+      const cw = (ch.charCodeAt(0) > 255 ? 1.0 : 0.6) * fontSize;
+      if (current.length > 0 && curW + cw > maxWidth) {
+        out.push(current);
+        current = ch;
+        curW = cw;
+      } else {
+        current += ch;
+        curW += cw;
+      }
+    }
+    if (current.length > 0) out.push(current);
+  }
+  return out.length > 0 ? out : [""];
+}
+
 /** Estimate world-space bounding box of a TextItem. */
-export function computeTextBBox(item: Pick<TextItem, "x" | "y" | "text" | "fontSize">): BBox {
-  const display = formatDisplayText(item.text);
-  const lines = display.split("\n");
+export function computeTextBBox(
+  item: Pick<TextItem, "x" | "y" | "text" | "fontSize" | "width">
+): BBox {
+  const lines = wrapTextLines(item.text, item.fontSize, item.width);
   let maxCols = 1;
   for (const line of lines) {
-    // Full-width CJK chars are ~1.0em, ASCII ~0.6em
     let cols = 0;
     for (let i = 0; i < line.length; i++) {
       cols += line.charCodeAt(i) > 255 ? 1.0 : 0.62;
     }
     if (cols > maxCols) maxCols = cols;
   }
-  const w = Math.max(item.fontSize * 1.5, maxCols * item.fontSize + 12);
+  const measuredW = Math.max(item.fontSize * 1.5, maxCols * item.fontSize + 12);
+  const w = item.width ? Math.max(item.width, measuredW) : measuredW;
   const h = Math.max(item.fontSize * 1.4, lines.length * item.fontSize * 1.35 + 8);
   return [
     round2(item.x - 4),
@@ -470,6 +513,71 @@ export function computeTextBBox(item: Pick<TextItem, "x" | "y" | "text" | "fontS
     round2(item.x + w),
     round2(item.y + h),
   ];
+}
+
+export function computeImageBBox(
+  img: Pick<ImageItem, "x" | "y" | "width" | "height">
+): BBox {
+  return [
+    round2(img.x),
+    round2(img.y),
+    round2(img.x + img.width),
+    round2(img.y + img.height),
+  ];
+}
+
+/** Generate clean vector stroke points for rectangle, ellipse, or straight line. */
+export function buildShapePoints(
+  shape: ShapeType,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number
+): StrokePoint[] {
+  if (shape === "line") {
+    const steps = 12;
+    const pts: StrokePoint[] = [];
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      pts.push([round2(x0 + (x1 - x0) * t), round2(y0 + (y1 - y0) * t), 0.5]);
+    }
+    return pts;
+  }
+
+  const minX = Math.min(x0, x1);
+  const maxX = Math.max(x0, x1);
+  const minY = Math.min(y0, y1);
+  const maxY = Math.max(y0, y1);
+
+  if (shape === "rect") {
+    const seg = 6;
+    const pts: StrokePoint[] = [];
+    const addEdge = (ax: number, ay: number, bx: number, by: number) => {
+      for (let i = 0; i < seg; i++) {
+        const t = i / seg;
+        pts.push([round2(ax + (bx - ax) * t), round2(ay + (by - ay) * t), 0.5]);
+      }
+    };
+    addEdge(minX, minY, maxX, minY);
+    addEdge(maxX, minY, maxX, maxY);
+    addEdge(maxX, maxY, minX, maxY);
+    addEdge(minX, maxY, minX, minY);
+    pts.push([round2(minX), round2(minY), 0.5]);
+    return pts;
+  }
+
+  // Ellipse
+  const cx = (minX + maxX) * 0.5;
+  const cy = (minY + maxY) * 0.5;
+  const rx = Math.max(1, (maxX - minX) * 0.5);
+  const ry = Math.max(1, (maxY - minY) * 0.5);
+  const segments = 48;
+  const pts: StrokePoint[] = [];
+  for (let i = 0; i <= segments; i++) {
+    const a = (i / segments) * Math.PI * 2;
+    pts.push([round2(cx + Math.cos(a) * rx), round2(cy + Math.sin(a) * ry), 0.5]);
+  }
+  return pts;
 }
 
 export function pointInBBox(wx: number, wy: number, bbox: BBox, pad = 0): boolean {

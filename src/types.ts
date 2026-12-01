@@ -1,5 +1,6 @@
 export type BrushType = "pen" | "pencil" | "marker" | "fill";
-export type ToolKind = BrushType | "eraser" | "lasso";
+export type ShapeType = "rect" | "ellipse" | "line";
+export type ToolKind = BrushType | "eraser" | "lasso" | "text" | ShapeType;
 export type BackgroundStyle = "paper" | "grid" | "dot" | "dark" | "dark-grid";
 
 /** [x, y, pressure] tuple for compact JSON serialization */
@@ -29,6 +30,21 @@ export interface TextItem {
   text: string;
   color: string;
   fontSize: number;
+  /** Optional wrap width in world units (PowerPoint-style text box) */
+  width?: number;
+  rotation: number;
+  layer: number;
+  bbox: BBox;
+}
+
+export interface ImageItem {
+  id: string;
+  /** Vault-relative file path */
+  path: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
   rotation: number;
   layer: number;
   bbox: BBox;
@@ -52,6 +68,7 @@ export interface VecSketchDocument {
   gridSize: number;
   strokes: Stroke[];
   texts?: TextItem[];
+  images?: ImageItem[];
 }
 
 export interface ToolSlot {
@@ -263,6 +280,7 @@ export function createEmptyDocument(background: BackgroundStyle = "paper"): VecS
     gridSize: 40,
     strokes: [],
     texts: [],
+    images: [],
   };
 }
 
@@ -340,6 +358,9 @@ export function parseSketchFile(
     if (parsed && parsed.version === 1 && Array.isArray(parsed.strokes)) {
       if (!Array.isArray(parsed.texts)) {
         parsed.texts = [];
+      }
+      if (!Array.isArray(parsed.images)) {
+        parsed.images = [];
       }
       return parsed as VecSketchDocument;
     }

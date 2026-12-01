@@ -1,6 +1,8 @@
 import {
+  buildShapePoints,
   combineAllBBoxes,
   computeBBox,
+  computeImageBBox,
   computeTextBBox,
   deformStrokeEndpoint,
   findNearestStroke,
@@ -15,6 +17,7 @@ import {
   transformStrokePoints,
 } from "./geometry";
 import {
+  cloneImage,
   cloneState,
   cloneStroke,
   cloneText,
@@ -30,7 +33,9 @@ import {
   BrushType,
   generateId,
   getStrokeLayer,
+  ImageItem,
   InfiniteSketchSettings,
+  ShapeType,
   Stroke,
   StrokePoint,
   TextItem,
@@ -63,6 +68,8 @@ export interface ControllerCallbacks {
   onHistoryChanged: (canUndo: boolean, canRedo: boolean) => void;
   onToolIndexShortcut: (index: number) => void;
   onSelectModeShortcut: () => void;
+  onRequestTextInput: (x: number, y: number, width?: number) => void;
+  resolveImageUrl: (path: string) => string;
   onShowToast?: (message: string) => void;
 }
 
@@ -91,6 +98,11 @@ export class CanvasController {
   private selectedIds = new Set<string>();
   private lassoPoints: Point2D[] = [];
   private lassoStartScreen: Point2D | null = null;
+
+  // PowerPoint-style Text Box & Shape drag state
+  private textBoxDraft: { x0: number; y0: number; x1: number; y1: number } | null = null;
+  private shapeDragStart: Point2D | null = null;
+  private imageCache = new Map<string, HTMLImageElement>();
 
   // Continuous sweep eraser state
   private eraserCursor: { x: number; y: number; radius: number } | null = null;
@@ -200,8 +212,28 @@ export class CanvasController {
     return this.doc.texts;
   }
 
+  private getImages(): ImageItem[] {
+    if (!this.doc.images) this.doc.images = [];
+    return this.doc.images;
+  }
+
+  private getImageElement(path: string): HTMLImageElement | null {
+    let img = this.imageCache.get(path);
+    if (!img) {
+      img = new Image();
+      img.onload = () => this.requestRender();
+      img.src = this.callbacks.resolveImageUrl(path);
+      this.imageCache.set(path, img);
+    }
+    return img;
+  }
+
   private snapshotState(): DocState {
-    return cloneState({ strokes: this.doc.strokes, texts: this.getTexts() });
+    return cloneState({
+      strokes: this.doc.strokes,
+      texts: this.getTexts(),
+      images: this.getImages(),
+    });
   }
 
   private emitSelection(): void {
@@ -277,6 +309,8 @@ export class CanvasController {
           selectionTransform: this.selectionTransform,
           lassoPoints: this.lassoPoints,
           eraserCursor: this.eraserCursor,
+          textBoxDraft: this.textBoxDraft,
+          getImageElement: (p) => this.getImageElement(p),
         });
       }
       this.rafId = requestAnimationFrame(tick);
@@ -308,23 +342,24 @@ export class CanvasController {
     };
   }
 
-  // ---- Text Box Creation & Editing ----
+  // ---- Text Box & Image Creation ----
 
-  addTextAtCenter(rawText: string, color?: string): TextItem | null {
+  addTextAt(rawText: string, x: number, y: number, width?: number, color?: string): TextItem | null {
     const trimmed = rawText.trim();
     if (!trimmed) return null;
     const before = this.snapshotState();
     const vp = this.doc.viewport;
     const fontSize = round2(Math.max(12, Math.min(72, 20 / vp.zoom)));
-    const defaultColor = this.doc.background.startsWith("dark") ? "#f3f4f6" : "#1e1f22";
+    const defaultColor = this.doc.background.startsWith("dark") ? "#f3f4f6" : "#1c1b1a";
 
     const item: TextItem = {
       id: generateId(),
-      x: round2(vp.x - fontSize * 2),
-      y: round2(vp.y - fontSize * 0.6),
+      x: round2(x),
+      y: round2(y),
       text: trimmed,
       color: color ?? defaultColor,
       fontSize,
+      width: width && width > fontSize * 2 ? round2(width) : undefined,
       rotation: 0,
       layer: 2,
       bbox: [0, 0, 0, 0],
@@ -332,6 +367,41 @@ export class CanvasController {
     item.bbox = computeTextBBox(item);
 
     this.getTexts().push(item);
+    this.history.push(createStateSnapshotCommand(before, this.snapshotState()));
+    this.selectedIds = new Set([item.id]);
+    this.emitSelection();
+    this.notifyChange();
+    this.requestRender();
+    return item;
+  }
+
+  addImageAtCenter(path: string, naturalWidth: number, naturalHeight: number): ImageItem {
+    const before = this.snapshotState();
+    const vp = this.doc.viewport;
+    const maxWorldW = Math.max(160, (this.width * 0.55) / vp.zoom);
+    const maxWorldH = Math.max(160, (this.height * 0.55) / vp.zoom);
+    const ratio = Math.min(
+      1,
+      maxWorldW / Math.max(1, naturalWidth),
+      maxWorldH / Math.max(1, naturalHeight)
+    );
+    const w = round2(Math.max(40, naturalWidth * ratio));
+    const h = round2(Math.max(40, naturalHeight * ratio));
+
+    const item: ImageItem = {
+      id: generateId(),
+      path,
+      x: round2(vp.x - w * 0.5),
+      y: round2(vp.y - h * 0.5),
+      width: w,
+      height: h,
+      rotation: 0,
+      layer: 0,
+      bbox: [0, 0, 0, 0],
+    };
+    item.bbox = computeImageBBox(item);
+
+    this.getImages().push(item);
     this.history.push(createStateSnapshotCommand(before, this.snapshotState()));
     this.selectedIds = new Set([item.id]);
     this.emitSelection();
@@ -396,7 +466,14 @@ export class CanvasController {
         return;
       }
 
-      if (this.palmRejection && this.activeTool.kind !== "lasso") {
+      if (
+        this.palmRejection &&
+        this.activeTool.kind !== "lasso" &&
+        this.activeTool.kind !== "text" &&
+        this.activeTool.kind !== "rect" &&
+        this.activeTool.kind !== "ellipse" &&
+        this.activeTool.kind !== "line"
+      ) {
         this.isPanning = true;
         this.panLastScreen = pos;
         return;
@@ -439,6 +516,34 @@ export class CanvasController {
       this.clearSelection();
       this.lassoStartScreen = pos;
       this.lassoPoints = [world];
+      this.requestRender();
+      return;
+    }
+
+    if (this.activeTool.kind === "text") {
+      this.textBoxDraft = { x0: world.x, y0: world.y, x1: world.x, y1: world.y };
+      this.requestRender();
+      return;
+    }
+
+    if (
+      this.activeTool.kind === "rect" ||
+      this.activeTool.kind === "ellipse" ||
+      this.activeTool.kind === "line"
+    ) {
+      this.shapeDragStart = world;
+      const pts = buildShapePoints(this.activeTool.kind, world.x, world.y, world.x, world.y);
+      this.activeStroke = {
+        id: generateId(),
+        tool: "pen",
+        color: this.activeTool.color,
+        width: this.activeTool.width,
+        opacity: this.activeTool.opacity,
+        pressureSensitivity: 0,
+        layer: 1,
+        points: pts,
+        bbox: computeBBox(pts, this.activeTool.width),
+      };
       this.requestRender();
       return;
     }
@@ -531,6 +636,53 @@ export class CanvasController {
         this.lassoPoints.push(world);
         this.requestRender();
       }
+      return;
+    }
+
+    if (this.activeTool.kind === "text" && this.textBoxDraft) {
+      const world = screenToWorld(pos.x, pos.y, this.doc.viewport, this.width, this.height);
+      this.textBoxDraft.x1 = world.x;
+      this.textBoxDraft.y1 = world.y;
+      this.requestRender();
+      return;
+    }
+
+    if (
+      (this.activeTool.kind === "rect" ||
+        this.activeTool.kind === "ellipse" ||
+        this.activeTool.kind === "line") &&
+      this.shapeDragStart &&
+      this.activeStroke
+    ) {
+      let world = screenToWorld(pos.x, pos.y, this.doc.viewport, this.width, this.height);
+      if (e.shiftKey) {
+        const dx = world.x - this.shapeDragStart.x;
+        const dy = world.y - this.shapeDragStart.y;
+        if (this.activeTool.kind === "line") {
+          const angle = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+          const dist = Math.hypot(dx, dy);
+          world = {
+            x: this.shapeDragStart.x + Math.cos(angle) * dist,
+            y: this.shapeDragStart.y + Math.sin(angle) * dist,
+          };
+        } else {
+          const side = Math.max(Math.abs(dx), Math.abs(dy));
+          world = {
+            x: this.shapeDragStart.x + Math.sign(dx || 1) * side,
+            y: this.shapeDragStart.y + Math.sign(dy || 1) * side,
+          };
+        }
+      }
+      const pts = buildShapePoints(
+        this.activeTool.kind as ShapeType,
+        this.shapeDragStart.x,
+        this.shapeDragStart.y,
+        world.x,
+        world.y
+      );
+      this.activeStroke.points = pts;
+      this.activeStroke.bbox = computeBBox(pts, this.activeStroke.width);
+      this.requestRender();
       return;
     }
 
@@ -644,6 +796,15 @@ export class CanvasController {
           if (hit) {
             this.selectedIds.add(hit.id);
             this.emitSelection();
+          } else {
+            const imgs = this.getImages();
+            for (let i = imgs.length - 1; i >= 0; i--) {
+              if (pointInBBox(world.x, world.y, imgs[i].bbox, 6 / this.doc.viewport.zoom)) {
+                this.selectedIds.add(imgs[i].id);
+                this.emitSelection();
+                break;
+              }
+            }
           }
         }
       } else if (this.lassoPoints.length >= 3) {
@@ -659,10 +820,51 @@ export class CanvasController {
             this.selectedIds.add(t.id);
           }
         }
+        for (const im of this.getImages()) {
+          const cx = (im.bbox[0] + im.bbox[2]) * 0.5;
+          const cy = (im.bbox[1] + im.bbox[3]) * 0.5;
+          if (pointInPolygon(cx, cy, this.lassoPoints)) {
+            this.selectedIds.add(im.id);
+          }
+        }
         this.emitSelection();
       }
       this.lassoPoints = [];
       this.lassoStartScreen = null;
+      this.requestRender();
+      return;
+    }
+
+    if (this.activeTool.kind === "text" && this.textBoxDraft) {
+      const d = this.textBoxDraft;
+      this.textBoxDraft = null;
+      const rx = Math.min(d.x0, d.x1);
+      const ry = Math.min(d.y0, d.y1);
+      const rw = Math.abs(d.x1 - d.x0);
+      this.requestRender();
+      this.callbacks.onRequestTextInput(
+        rx,
+        ry,
+        rw > 30 / this.doc.viewport.zoom ? rw : undefined
+      );
+      return;
+    }
+
+    if (
+      (this.activeTool.kind === "rect" ||
+        this.activeTool.kind === "ellipse" ||
+        this.activeTool.kind === "line") &&
+      this.activeStroke
+    ) {
+      const finished = this.activeStroke;
+      this.activeStroke = null;
+      this.shapeDragStart = null;
+      const [minX, minY, maxX, maxY] = finished.bbox;
+      if (Math.hypot(maxX - minX, maxY - minY) > 4 / this.doc.viewport.zoom) {
+        this.doc.strokes.push(finished);
+        this.history.push(createAddStrokesCommand([finished]));
+        this.notifyChange();
+      }
       this.requestRender();
       return;
     }
@@ -728,6 +930,7 @@ export class CanvasController {
     const bboxes = [
       ...this.doc.strokes.filter((s) => this.selectedIds.has(s.id)).map((s) => s.bbox),
       ...this.getTexts().filter((t) => this.selectedIds.has(t.id)).map((t) => t.bbox),
+      ...this.getImages().filter((im) => this.selectedIds.has(im.id)).map((im) => im.bbox),
     ];
     return combineAllBBoxes(bboxes);
   }
@@ -735,7 +938,14 @@ export class CanvasController {
   private hitTestSelectionHandles(world: Point2D): SelectionDragMode {
     const selectedStrokes = this.doc.strokes.filter((s) => this.selectedIds.has(s.id));
     const selectedTexts = this.getTexts().filter((t) => this.selectedIds.has(t.id));
-    if (selectedStrokes.length === 0 && selectedTexts.length === 0) return "none";
+    const selectedImages = this.getImages().filter((im) => this.selectedIds.has(im.id));
+    if (
+      selectedStrokes.length === 0 &&
+      selectedTexts.length === 0 &&
+      selectedImages.length === 0
+    ) {
+      return "none";
+    }
 
     const hitR = 20 / this.doc.viewport.zoom;
 
@@ -743,6 +953,7 @@ export class CanvasController {
     if (
       selectedStrokes.length === 1 &&
       selectedTexts.length === 0 &&
+      selectedImages.length === 0 &&
       selectedStrokes[0].tool !== "fill" &&
       selectedStrokes[0].points.length >= 2
     ) {
@@ -923,6 +1134,7 @@ export class CanvasController {
         t.x = round2(xf.pivotX + rx * cos - ry * sin);
         t.y = round2(xf.pivotY + rx * sin + ry * cos);
         t.fontSize = round2(Math.min(200, Math.max(8, t.fontSize * xf.scale)));
+        if (t.width) t.width = round2(t.width * xf.scale);
         t.rotation = round2((t.rotation ?? 0) + xf.rotation);
       }
       if (xf.dx !== 0 || xf.dy !== 0) {
@@ -930,6 +1142,28 @@ export class CanvasController {
         t.y = round2(t.y + xf.dy);
       }
       t.bbox = computeTextBBox(t);
+    }
+
+    for (const im of this.getImages()) {
+      if (!this.selectedIds.has(im.id)) continue;
+      if (xf.scale !== 1 || xf.rotation !== 0) {
+        const cx = im.x + im.width * 0.5;
+        const cy = im.y + im.height * 0.5;
+        const rx = (cx - xf.pivotX) * xf.scale;
+        const ry = (cy - xf.pivotY) * xf.scale;
+        const ncx = xf.pivotX + rx * cos - ry * sin;
+        const ncy = xf.pivotY + rx * sin + ry * cos;
+        im.width = round2(Math.max(16, im.width * xf.scale));
+        im.height = round2(Math.max(16, im.height * xf.scale));
+        im.x = round2(ncx - im.width * 0.5);
+        im.y = round2(ncy - im.height * 0.5);
+        im.rotation = round2((im.rotation ?? 0) + xf.rotation);
+      }
+      if (xf.dx !== 0 || xf.dy !== 0) {
+        im.x = round2(im.x + xf.dx);
+        im.y = round2(im.y + xf.dy);
+      }
+      im.bbox = computeImageBBox(im);
     }
 
     this.history.push(createStateSnapshotCommand(before, this.snapshotState()));
@@ -1151,10 +1385,12 @@ export class CanvasController {
     const next = this.history.undo({
       strokes: this.doc.strokes,
       texts: this.getTexts(),
+      images: this.getImages(),
     });
     if (!next) return;
     this.doc.strokes = next.strokes;
     this.doc.texts = next.texts;
+    this.doc.images = next.images;
     this.clearSelection();
     this.notifyChange();
     this.requestRender();
@@ -1164,10 +1400,12 @@ export class CanvasController {
     const next = this.history.redo({
       strokes: this.doc.strokes,
       texts: this.getTexts(),
+      images: this.getImages(),
     });
     if (!next) return;
     this.doc.strokes = next.strokes;
     this.doc.texts = next.texts;
+    this.doc.images = next.images;
     this.clearSelection();
     this.notifyChange();
     this.requestRender();
@@ -1243,6 +1481,17 @@ export class CanvasController {
       newIds.add(c.id);
     }
 
+    for (const im of [...this.getImages()]) {
+      if (!this.selectedIds.has(im.id)) continue;
+      const c = cloneImage(im);
+      c.id = generateId();
+      c.x = round2(c.x + offset);
+      c.y = round2(c.y + offset);
+      c.bbox = computeImageBBox(c);
+      this.getImages().push(c);
+      newIds.add(c.id);
+    }
+
     this.history.push(createStateSnapshotCommand(before, this.snapshotState()));
     this.selectedIds = newIds;
     this.emitSelection();
@@ -1255,6 +1504,7 @@ export class CanvasController {
     const before = this.snapshotState();
     this.doc.strokes = this.doc.strokes.filter((s) => !this.selectedIds.has(s.id));
     this.doc.texts = this.getTexts().filter((t) => !this.selectedIds.has(t.id));
+    this.doc.images = this.getImages().filter((im) => !this.selectedIds.has(im.id));
     this.history.push(createStateSnapshotCommand(before, this.snapshotState()));
     this.clearSelection();
     this.notifyChange();
@@ -1268,21 +1518,27 @@ export class CanvasController {
     const selected = this.doc.strokes.filter((s) => this.selectedIds.has(s.id));
     const otherTexts = this.getTexts().filter((t) => !this.selectedIds.has(t.id));
     const selectedTexts = this.getTexts().filter((t) => this.selectedIds.has(t.id));
+    const otherImages = this.getImages().filter((im) => !this.selectedIds.has(im.id));
+    const selectedImages = this.getImages().filter((im) => this.selectedIds.has(im.id));
 
     let maxOtherLayer = 1;
     for (const s of others) maxOtherLayer = Math.max(maxOtherLayer, getStrokeLayer(s));
     for (const t of otherTexts) maxOtherLayer = Math.max(maxOtherLayer, t.layer ?? 1);
+    for (const im of otherImages) maxOtherLayer = Math.max(maxOtherLayer, im.layer ?? 0);
 
     const allTop =
       selected.every((s) => getStrokeLayer(s) >= maxOtherLayer) &&
-      selectedTexts.every((t) => (t.layer ?? 1) >= maxOtherLayer);
+      selectedTexts.every((t) => (t.layer ?? 1) >= maxOtherLayer) &&
+      selectedImages.every((im) => (im.layer ?? 0) >= maxOtherLayer);
     const targetLayer = allTop ? maxOtherLayer + 1 : maxOtherLayer;
 
     for (const s of selected) s.layer = targetLayer;
     for (const t of selectedTexts) t.layer = targetLayer;
+    for (const im of selectedImages) im.layer = targetLayer;
 
     this.doc.strokes = [...others, ...selected];
     this.doc.texts = [...otherTexts, ...selectedTexts];
+    this.doc.images = [...otherImages, ...selectedImages];
     this.history.push(createStateSnapshotCommand(before, this.snapshotState()));
     this.notifyChange();
     this.requestRender();
@@ -1296,21 +1552,27 @@ export class CanvasController {
     const selected = this.doc.strokes.filter((s) => this.selectedIds.has(s.id));
     const otherTexts = this.getTexts().filter((t) => !this.selectedIds.has(t.id));
     const selectedTexts = this.getTexts().filter((t) => this.selectedIds.has(t.id));
+    const otherImages = this.getImages().filter((im) => !this.selectedIds.has(im.id));
+    const selectedImages = this.getImages().filter((im) => this.selectedIds.has(im.id));
 
     let minOtherLayer = 0;
     for (const s of others) minOtherLayer = Math.min(minOtherLayer, getStrokeLayer(s));
     for (const t of otherTexts) minOtherLayer = Math.min(minOtherLayer, t.layer ?? 1);
+    for (const im of otherImages) minOtherLayer = Math.min(minOtherLayer, im.layer ?? 0);
 
     const allBottom =
       selected.every((s) => getStrokeLayer(s) <= minOtherLayer) &&
-      selectedTexts.every((t) => (t.layer ?? 1) <= minOtherLayer);
+      selectedTexts.every((t) => (t.layer ?? 1) <= minOtherLayer) &&
+      selectedImages.every((im) => (im.layer ?? 0) <= minOtherLayer);
     const targetLayer = allBottom ? minOtherLayer - 1 : minOtherLayer;
 
     for (const s of selected) s.layer = targetLayer;
     for (const t of selectedTexts) t.layer = targetLayer;
+    for (const im of selectedImages) im.layer = targetLayer;
 
     this.doc.strokes = [...selected, ...others];
     this.doc.texts = [...selectedTexts, ...otherTexts];
+    this.doc.images = [...selectedImages, ...otherImages];
     this.history.push(createStateSnapshotCommand(before, this.snapshotState()));
     this.notifyChange();
     this.requestRender();
@@ -1333,6 +1595,7 @@ export class CanvasController {
     const bbox = combineAllBBoxes([
       ...this.doc.strokes.map((s) => s.bbox),
       ...this.getTexts().map((t) => t.bbox),
+      ...this.getImages().map((im) => im.bbox),
     ]);
     if (!bbox) {
       this.resetView();

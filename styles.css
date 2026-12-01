@@ -106,9 +106,27 @@
   cursor: default;
 }
 
+.isketch-root button.isketch-icon-btn.is-active,
 .isketch-root button.isketch-pill-btn.is-active {
   background: rgba(59, 130, 246, 0.42) !important;
   color: #dbeafe !important;
+}
+
+.isketch-shape-menu {
+  position: absolute;
+  top: 54px;
+  left: 16px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: rgba(28, 30, 36, 0.94);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  padding: 5px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+  z-index: 35;
 }
 
 .isketch-btn-icon {

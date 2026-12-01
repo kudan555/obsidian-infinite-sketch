@@ -1,43 +1,46 @@
 const SVG_NS = "http://www.w3.org/2000/svg";
 
-// 12-hue outer ring (rich tones) + 12-hue middle ring (soft/pastel tones) + 6 neutrals
-const OUTER_HUES = [
-  "#dc2626", // Red
-  "#ea580c", // Orange
-  "#f59e0b", // Amber
-  "#eab308", // Yellow
-  "#84cc16", // Lime
-  "#22c55e", // Green
-  "#0d9488", // Teal
-  "#06b6d4", // Cyan
-  "#3b82f6", // Blue
-  "#4f46e5", // Indigo
-  "#7c3aed", // Violet
-  "#e11d74", // Rose
+// Authentic COPIC Marker inspired palette:
+// Outer ring: 12 rich mid-deep COPIC tones (paper-friendly, refined saturation)
+const OUTER_COPIC: { code: string; hex: string }[] = [
+  { code: "R29 Lipstick Red", hex: "#d64545" },
+  { code: "YR07 Cadmium Orange", hex: "#e6733c" },
+  { code: "Y17 Golden Yellow", hex: "#e8bd41" },
+  { code: "YG06 Yellowish Green", hex: "#8cb853" },
+  { code: "G17 Forest Green", hex: "#2f8c66" },
+  { code: "BG15 Aqua", hex: "#4db8b3" },
+  { code: "B26 Cobalt Blue", hex: "#3d7ec2" },
+  { code: "B39 Prussian Blue", hex: "#315282" },
+  { code: "BV08 Blue Violet", hex: "#6f5da8" },
+  { code: "RV29 Crimson", hex: "#c74878" },
+  { code: "E37 Sepia", hex: "#9c6b43" },
+  { code: "E27 Milk Chocolate", hex: "#6e4d37" },
 ];
 
-const MIDDLE_HUES = [
-  "#fca5a5",
-  "#fdba74",
-  "#fcd34d",
-  "#fef08a",
-  "#bef264",
-  "#86efac",
-  "#5eead4",
-  "#38d9e8",
-  "#93c5fd",
-  "#a5b4fc",
-  "#c4b5fd",
-  "#f9a8d4",
+// Middle ring: 12 soft pastel COPIC tones (ideal for fills & highlights)
+const MIDDLE_COPIC: { code: string; hex: string }[] = [
+  { code: "R20 Blush", hex: "#f5c4be" },
+  { code: "YR00 Powder Pink", hex: "#f7d4bc" },
+  { code: "Y02 Canary", hex: "#f7ea9c" },
+  { code: "YG01 Green Bice", hex: "#d5e8a8" },
+  { code: "G00 Jade Green", hex: "#c2e6d6" },
+  { code: "BG000 Pale Aqua", hex: "#c7ecec" },
+  { code: "B00 Frost Blue", hex: "#c2e0f4" },
+  { code: "B41 Powder Blue", hex: "#c4d6eb" },
+  { code: "BV00 Mauve Shadow", hex: "#d6cfe8" },
+  { code: "RV02 Sugared Almond", hex: "#f2cde0" },
+  { code: "E31 Brick Beige", hex: "#e6d2b8" },
+  { code: "E00 Cotton Pearl", hex: "#f4e5d8" },
 ];
 
-const NEUTRALS = [
-  "#1e1f22", // Ink Black
-  "#4a4a4f", // Charcoal
-  "#7c4a2d", // Sepia
-  "#9aa0a6", // Cool Gray
-  "#d6d3cb", // Warm Light Gray
-  "#f8f7f2", // Paper White
+// Inner ring: COPIC Warm Grays & Black/Paper White
+const NEUTRALS_COPIC: { code: string; hex: string }[] = [
+  { code: "100 Black", hex: "#1c1b1a" },
+  { code: "W7 Warm Gray 7", hex: "#524f4b" },
+  { code: "W5 Warm Gray 5", hex: "#827e78" },
+  { code: "W3 Warm Gray 3", hex: "#b3afa8" },
+  { code: "W1 Warm Gray 1", hex: "#dcd9d2" },
+  { code: "0 Paper White", hex: "#f8f7f2" },
 ];
 
 function polar(cx: number, cy: number, r: number, angleRad: number): [number, number] {
@@ -67,7 +70,7 @@ function ringSectorPath(
 }
 
 /**
- * Renders a Concepts/COPIC-inspired concentric circular color wheel using safe SVG DOM APIs.
+ * Renders a COPIC-inspired concentric circular color wheel using safe SVG DOM APIs.
  */
 export function renderColorWheel(
   parent: HTMLElement,
@@ -87,30 +90,33 @@ export function renderColorWheel(
   const cy = 100;
   const normalizedActive = activeColor.toLowerCase();
 
-  const addRing = (colors: string[], rInner: number, rOuter: number) => {
-    const step = (Math.PI * 2) / colors.length;
-    const gap = 0.025;
-    colors.forEach((hex, idx) => {
+  const addRing = (items: { code: string; hex: string }[], rInner: number, rOuter: number) => {
+    const step = (Math.PI * 2) / items.length;
+    const gap = 0.022;
+    items.forEach((item, idx) => {
       const a0 = -Math.PI / 2 + idx * step + gap;
       const a1 = -Math.PI / 2 + (idx + 1) * step - gap;
       const path = document.createElementNS(SVG_NS, "path");
       path.setAttribute("d", ringSectorPath(cx, cy, rInner, rOuter, a0, a1));
-      path.setAttribute("fill", hex);
-      const isSelected = hex.toLowerCase() === normalizedActive;
-      path.setAttribute("stroke", isSelected ? "#ffffff" : "rgba(20,22,28,0.65)");
+      path.setAttribute("fill", item.hex);
+      const isSelected = item.hex.toLowerCase() === normalizedActive;
+      path.setAttribute("stroke", isSelected ? "#ffffff" : "rgba(24,24,28,0.55)");
       path.setAttribute("stroke-width", isSelected ? "3" : "1");
       path.classList.add("isketch-cw-sector");
+      const title = document.createElementNS(SVG_NS, "title");
+      title.textContent = item.code;
+      path.appendChild(title);
       path.addEventListener("click", (e) => {
         e.stopPropagation();
-        onPick(hex);
+        onPick(item.hex);
       });
       svg.appendChild(path);
     });
   };
 
-  addRing(OUTER_HUES, 70, 96);
-  addRing(MIDDLE_HUES, 44, 68);
-  addRing(NEUTRALS, 20, 42);
+  addRing(OUTER_COPIC, 70, 96);
+  addRing(MIDDLE_COPIC, 44, 68);
+  addRing(NEUTRALS_COPIC, 20, 42);
 
   // Center preview circle showing active color
   const center = document.createElementNS(SVG_NS, "circle");
