@@ -70,6 +70,7 @@ export interface ControllerCallbacks {
   onToolIndexShortcut: (index: number) => void;
   onSelectModeShortcut: () => void;
   onRequestTextInput: (x: number, y: number, width?: number) => void;
+  onCanvasTapWhileEditingText?: () => boolean;
   resolveImageUrl: (path: string) => string;
   onShowToast?: (message: string) => void;
 }
@@ -456,6 +457,13 @@ export class CanvasController {
   // ---- Pointer / Touch / Stylus Handling ----
 
   private onPointerDown(e: PointerEvent): void {
+    // If user is currently typing in the inline text editor, tapping canvas commits it cleanly!
+    if (this.callbacks.onCanvasTapWhileEditingText?.()) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+
     e.preventDefault();
     e.stopPropagation();
     try {

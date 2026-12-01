@@ -157,6 +157,7 @@ export class InfiniteSketchView extends TextFileView {
         onToolIndexShortcut: (idx) => this.ui?.selectToolByIndex(idx),
         onSelectModeShortcut: () => this.ui?.toggleSelectMode(),
         onRequestTextInput: (x, y, w) => this.ui?.openTextModalAt(x, y, w),
+        onCanvasTapWhileEditingText: () => this.ui?.commitInlineTextIfOpen() ?? false,
         resolveImageUrl: (path) => this.app.vault.adapter.getResourcePath(path),
         onShowToast: (msg) => this.ui?.showToast(msg),
       }

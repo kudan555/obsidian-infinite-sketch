@@ -351,6 +351,14 @@ export class SketchOverlayUI {
     setIcon(this.shapeBtn, "shapes");
     this.shapeBtn.addEventListener("click", () => {
       this.shapeMenuOpen = !this.shapeMenuOpen;
+      if (this.shapeMenuOpen) {
+        const rootRect = this.container.getBoundingClientRect();
+        const btnRect = this.shapeBtn.getBoundingClientRect();
+        const left = Math.max(8, btnRect.left - rootRect.left - 12);
+        const top = btnRect.bottom - rootRect.top + 8;
+        this.shapeMenuEl.style.left = `${left}px`;
+        this.shapeMenuEl.style.top = `${top}px`;
+      }
       this.shapeMenuEl.toggleClass("is-hidden", !this.shapeMenuOpen);
     });
 
@@ -946,6 +954,16 @@ export class SketchOverlayUI {
 
   // ---- Direct On-Canvas Inline Text Editor (no popup modal!) ----
 
+  isInlineTextEditing(): boolean {
+    return !this.textModalEl.hasClass("is-hidden");
+  }
+
+  commitInlineTextIfOpen(): boolean {
+    if (!this.isInlineTextEditing()) return false;
+    this.submitInlineText();
+    return true;
+  }
+
   private buildTextModal(): void {
     this.textModalEl = this.container.createDiv({
       cls: "isketch-inline-editor-wrap is-hidden",
@@ -961,7 +979,7 @@ export class SketchOverlayUI {
     });
     this.textAreaEl.addEventListener("input", () => {
       this.textAreaEl.style.height = "auto";
-      this.textAreaEl.style.height = `${Math.max(32, this.textAreaEl.scrollHeight)}px`;
+      this.textAreaEl.style.height = `${Math.max(36, this.textAreaEl.scrollHeight)}px`;
     });
     this.textAreaEl.addEventListener("keydown", (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
@@ -972,10 +990,25 @@ export class SketchOverlayUI {
         this.cancelInlineText();
       }
     });
-    this.textAreaEl.addEventListener("blur", () => {
-      if (!this.textModalEl.hasClass("is-hidden")) {
-        this.submitInlineText();
-      }
+
+    const bar = this.textModalEl.createDiv({ cls: "isketch-inline-editor-bar" });
+    const cancelBtn = bar.createEl("button", {
+      cls: "isketch-inline-mini-btn",
+      text: "×",
+      attr: { "aria-label": "キャンセル (Esc)" },
+    });
+    cancelBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.cancelInlineText();
+    });
+    const okBtn = bar.createEl("button", {
+      cls: "isketch-inline-mini-btn is-primary",
+      text: "✓ 確定",
+      attr: { "aria-label": "確定 (Ctrl+Enter / 枠外タップ)" },
+    });
+    okBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.submitInlineText();
     });
   }
 

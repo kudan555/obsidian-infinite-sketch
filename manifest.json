@@ -1,7 +1,7 @@
 {
   "id": "infinite-sketch",
   "name": "Infinite Sketch",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "minAppVersion": "1.4.0",
   "description": "Concepts-inspired infinite vector sketching canvas optimized for Android and Windows.",
   "author": "kutus",
