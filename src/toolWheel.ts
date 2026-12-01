@@ -68,6 +68,9 @@ export class SketchOverlayUI {
 
   private selectionBarEl!: HTMLElement;
   private selectionCountEl!: HTMLElement;
+  private selectionPaletteEl!: HTMLElement;
+  private selectionColorDotEl!: HTMLElement;
+  private selectionPaletteOpen = false;
   private toastEl!: HTMLElement;
   private toastTimer: number | null = null;
 
@@ -132,10 +135,12 @@ export class SketchOverlayUI {
 
   updateSelectionCount(count: number): void {
     if (count > 0) {
-      this.selectionCountEl.setText(`${count} 個選択`);
+      this.selectionCountEl.setText(`${count} 個`);
       this.selectionBarEl.removeClass("is-hidden");
     } else {
       this.selectionBarEl.addClass("is-hidden");
+      this.selectionPaletteOpen = false;
+      this.selectionPaletteEl.addClass("is-hidden");
     }
   }
 
@@ -560,6 +565,38 @@ export class SketchOverlayUI {
   }
 
   private buildSelectionBar(): void {
+    // Popup color palette above the selection bar
+    this.selectionPaletteEl = this.container.createDiv({
+      cls: "isketch-selection-palette is-hidden",
+    });
+    blockSidebarSwipe(this.selectionPaletteEl);
+
+    const palGrid = this.selectionPaletteEl.createDiv({ cls: "isketch-selection-palette-grid" });
+    for (const item of COPIC_PALETTE) {
+      const sw = palGrid.createEl("button", {
+        cls: "isketch-color-swatch",
+        attr: { "aria-label": item.name, title: item.name },
+      });
+      sw.style.backgroundColor = item.hex;
+      sw.addEventListener("click", () => {
+        this.selectionColorDotEl.style.backgroundColor = item.hex;
+        this.callbacks.onSelectionColor(item.hex);
+        this.toggleSelectionPalette(false);
+      });
+    }
+
+    const customRow = this.selectionPaletteEl.createDiv({ cls: "isketch-custom-color-row" });
+    customRow.createSpan({ text: "カスタム色" });
+    const picker = customRow.createEl("input", {
+      type: "color",
+      attr: { value: "#1e1f22" },
+    });
+    picker.addEventListener("input", () => {
+      this.selectionColorDotEl.style.backgroundColor = picker.value;
+      this.callbacks.onSelectionColor(picker.value);
+    });
+
+    // Main bottom selection bar
     this.selectionBarEl = this.container.createDiv({
       cls: "isketch-selection-bar is-hidden",
     });
@@ -567,19 +604,18 @@ export class SketchOverlayUI {
 
     this.selectionCountEl = this.selectionBarEl.createSpan({
       cls: "isketch-selection-count",
-      text: "0 個選択",
+      text: "0 個",
     });
 
-    const quickColors = ["#1e1f22", "#1d4e89", "#38d9e8", "#2f7d4c", "#dc2626", "#ea580c", "#eab308"];
-    const colorRow = this.selectionBarEl.createDiv({ cls: "isketch-selection-colors" });
-    for (const hex of quickColors) {
-      const btn = colorRow.createEl("button", {
-        cls: "isketch-mini-swatch",
-        attr: { "aria-label": `色を ${hex} に変更` },
-      });
-      btn.style.backgroundColor = hex;
-      btn.addEventListener("click", () => this.callbacks.onSelectionColor(hex));
-    }
+    // Single compact color button that toggles the palette popup
+    const colorBtn = this.selectionBarEl.createEl("button", {
+      cls: "isketch-action-btn",
+      attr: { "aria-label": "色を変更（パレット開閉）" },
+    });
+    this.selectionColorDotEl = colorBtn.createSpan({ cls: "isketch-selection-color-dot" });
+    this.selectionColorDotEl.style.backgroundColor = "#3b82f6";
+    colorBtn.createSpan({ text: "色" });
+    colorBtn.addEventListener("click", () => this.toggleSelectionPalette());
 
     const addActionBtn = (
       iconName: string,
@@ -619,5 +655,10 @@ export class SketchOverlayUI {
     addActionBtn("x", "", "選択解除 (Esc)", "", () =>
       this.callbacks.onSelectionClear()
     );
+  }
+
+  private toggleSelectionPalette(force?: boolean): void {
+    this.selectionPaletteOpen = force ?? !this.selectionPaletteOpen;
+    this.selectionPaletteEl.toggleClass("is-hidden", !this.selectionPaletteOpen);
   }
 }
