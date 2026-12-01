@@ -70,6 +70,7 @@ export interface ControllerCallbacks {
   onToolIndexShortcut: (index: number) => void;
   onSelectModeShortcut: () => void;
   onRequestTextInput: (x: number, y: number, width?: number) => void;
+  onRequestEditText?: (item: TextItem) => void;
   onCanvasTapWhileEditingText?: () => boolean;
   resolveImageUrl: (path: string) => string;
   onShowToast?: (message: string) => void;
@@ -100,6 +101,8 @@ export class CanvasController {
   private selectedIds = new Set<string>();
   private lassoPoints: Point2D[] = [];
   private lassoStartScreen: Point2D | null = null;
+  private lastTextTapId: string | null = null;
+  private lastTextTapTime = 0;
 
   // PowerPoint-style Text Box & Shape drag state
   private textBoxDraft: { x0: number; y0: number; x1: number; y1: number } | null = null;
@@ -845,7 +848,27 @@ export class CanvasController {
 
     if (this.activeTool.kind === "lasso") {
       if (this.selectionMode !== "none") {
+        const wasMove = this.selectionMode === "move";
+        const movedDist = this.selectionTransform
+          ? Math.hypot(this.selectionTransform.dx, this.selectionTransform.dy)
+          : 999;
         this.commitSelectionGesture();
+        // Double-tap on already-selected single text => open direct inline edit!
+        if (wasMove && movedDist < 6 / this.doc.viewport.zoom && this.selectedIds.size === 1) {
+          const onlyId = Array.from(this.selectedIds)[0];
+          const textItem = this.getTexts().find((t) => t.id === onlyId);
+          if (textItem) {
+            const now = performance.now();
+            if (this.lastTextTapId === textItem.id && now - this.lastTextTapTime < 420) {
+              this.lastTextTapId = null;
+              this.lastTextTapTime = 0;
+              this.callbacks.onRequestEditText?.(textItem);
+            } else {
+              this.lastTextTapId = textItem.id;
+              this.lastTextTapTime = now;
+            }
+          }
+        }
         this.requestRender();
         return;
       }
@@ -869,6 +892,8 @@ export class CanvasController {
         if (hitText) {
           this.selectedIds.add(hitText.id);
           this.emitSelection();
+          this.lastTextTapId = hitText.id;
+          this.lastTextTapTime = performance.now();
         } else {
           const hit = findNearestStroke(
             this.doc.strokes,

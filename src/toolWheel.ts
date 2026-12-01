@@ -227,6 +227,16 @@ export class SketchOverlayUI {
     this.openInlineTextEditor(null, "", geom, undefined);
   }
 
+  openTextEditorForItem(t: TextItem): void {
+    const geom = this.callbacks.getTextScreenGeometry(
+      t.x,
+      t.y,
+      t.fontSize,
+      t.width ?? t.bbox[2] - t.bbox[0]
+    );
+    this.openInlineTextEditor(t.id, t.text, geom, t.color);
+  }
+
   updateHistoryState(canUndo: boolean, canRedo: boolean): void {
     this.undoBtn.disabled = !canUndo;
     this.redoBtn.disabled = !canRedo;
