@@ -1,5 +1,5 @@
 import { bboxesOverlap, combineBBoxes, getVisibleWorldBBox, Point2D } from "./geometry";
-import { BackgroundStyle, Stroke, VecSketchDocument } from "./types";
+import { BackgroundStyle, getStrokeLayer, Stroke, VecSketchDocument } from "./types";
 
 export interface SelectionTransform {
   dx: number;
@@ -64,16 +64,50 @@ export function renderCanvas(
   // 4. Draw subtle origin crosshair
   drawOriginMarker(ctx, vp.zoom, doc.background.startsWith("dark"));
 
-  // 5. Render unselected visible strokes first
+  // 5. Render unselected visible strokes sorted by layer (background fill layer 0 first!)
   const strokes = doc.strokes;
   const hasSelection = overlay.selectedIds.size > 0;
   const xf = overlay.selectionTransform;
+  const activeIsBgFill =
+    overlay.activeStroke !== null && getStrokeLayer(overlay.activeStroke) <= 0;
 
+  // Collect layers present so we preserve exact layer ordering without mutating doc.strokes
+  const layerBuckets = new Map<number, Stroke[]>();
   for (let i = 0; i < strokes.length; i++) {
     const s = strokes[i];
     if (hasSelection && overlay.selectedIds.has(s.id)) continue;
     if (!bboxesOverlap(s.bbox, visibleBBox)) continue;
-    drawStroke(ctx, s);
+    const l = getStrokeLayer(s);
+    let bucket = layerBuckets.get(l);
+    if (!bucket) {
+      bucket = [];
+      layerBuckets.set(l, bucket);
+    }
+    bucket.push(s);
+  }
+  const sortedLayers = Array.from(layerBuckets.keys()).sort((a, b) => a - b);
+
+  // Draw background layers (layer <= 0)
+  for (const l of sortedLayers) {
+    if (l > 0) break;
+    const list = layerBuckets.get(l)!;
+    for (let i = 0; i < list.length; i++) {
+      drawStroke(ctx, list[i]);
+    }
+  }
+
+  // If currently drawing a Fill stroke, render it right on top of background layer (under ink!)
+  if (activeIsBgFill && overlay.activeStroke) {
+    drawStroke(ctx, overlay.activeStroke);
+  }
+
+  // Draw normal & foreground layers (layer > 0)
+  for (const l of sortedLayers) {
+    if (l <= 0) continue;
+    const list = layerBuckets.get(l)!;
+    for (let i = 0; i < list.length; i++) {
+      drawStroke(ctx, list[i]);
+    }
   }
 
   // 6. Render selected strokes in a single transformed group (zero allocation during drag/scale/rotate!)
@@ -93,6 +127,9 @@ export function renderCanvas(
       const s = strokes[i];
       if (!overlay.selectedIds.has(s.id)) continue;
       selectedStrokes.push(s);
+    }
+    selectedStrokes.sort((a, b) => getStrokeLayer(a) - getStrokeLayer(b));
+    for (const s of selectedStrokes) {
       drawStroke(ctx, s);
     }
 
@@ -148,8 +185,12 @@ export function renderCanvas(
       ctx.lineWidth = 1.5 * invScale;
       ctx.stroke();
 
-      // Single-stroke endpoint pull handles (Nudge-style!)
-      if (selectedStrokes.length === 1 && selectedStrokes[0].points.length >= 2) {
+      // Single-stroke endpoint pull handles (for non-fill strokes)
+      if (
+        selectedStrokes.length === 1 &&
+        selectedStrokes[0].tool !== "fill" &&
+        selectedStrokes[0].points.length >= 2
+      ) {
         const pts = selectedStrokes[0].points;
         const startPt = pts[0];
         const endPt = pts[pts.length - 1];
@@ -168,8 +209,8 @@ export function renderCanvas(
     ctx.restore();
   }
 
-  // 7. Active in-progress stroke
-  if (overlay.activeStroke) {
+  // 7. Active in-progress non-fill stroke (rendered on top)
+  if (overlay.activeStroke && !activeIsBgFill) {
     drawStroke(ctx, overlay.activeStroke);
   }
 
@@ -292,6 +333,26 @@ function drawStroke(ctx: CanvasRenderingContext2D, stroke: Stroke): void {
   ctx.fillStyle = stroke.color;
   ctx.strokeStyle = stroke.color;
 
+  // Concepts-style Fill tool: smooth closed polygon with evenodd fill
+  if (stroke.tool === "fill") {
+    if (n < 3) {
+      ctx.restore();
+      return;
+    }
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < n - 1; i++) {
+      const mx = (pts[i][0] + pts[i + 1][0]) * 0.5;
+      const my = (pts[i][1] + pts[i + 1][1]) * 0.5;
+      ctx.quadraticCurveTo(pts[i][0], pts[i][1], mx, my);
+    }
+    ctx.lineTo(pts[n - 1][0], pts[n - 1][1]);
+    ctx.closePath();
+    ctx.fill("evenodd");
+    ctx.restore();
+    return;
+  }
+
   // Single dot
   if (n === 1) {
     const r = Math.max(0.3, (stroke.width * getPressureScale(pts[0][2], sens)) * 0.5);
@@ -396,8 +457,11 @@ export function exportDocumentToSVG(doc: VecSketchDocument): string {
   const height = bbox ? Math.max(100, bbox[3] - bbox[1] + pad * 2) : 400;
   const theme = BG_COLORS[doc.background] ?? BG_COLORS.paper;
 
+  const sortedForSvg = [...doc.strokes].sort(
+    (a, b) => getStrokeLayer(a) - getStrokeLayer(b)
+  );
   const paths: string[] = [];
-  for (const s of doc.strokes) {
+  for (const s of sortedForSvg) {
     if (s.points.length === 0) continue;
     const dParts: string[] = [`M ${s.points[0][0]} ${s.points[0][1]}`];
     if (s.points.length === 1) {
@@ -411,10 +475,17 @@ export function exportDocumentToSVG(doc: VecSketchDocument): string {
       const last = s.points[s.points.length - 1];
       dParts.push(`L ${last[0]} ${last[1]}`);
     }
-    const linecap = s.tool === "marker" ? "square" : "round";
-    paths.push(
-      `  <path d="${dParts.join(" ")}" fill="none" stroke="${s.color}" stroke-width="${s.width}" stroke-opacity="${s.opacity}" stroke-linecap="${linecap}" stroke-linejoin="round" />`
-    );
+    if (s.tool === "fill") {
+      dParts.push("Z");
+      paths.push(
+        `  <path d="${dParts.join(" ")}" fill="${s.color}" fill-opacity="${s.opacity}" fill-rule="evenodd" stroke="none" />`
+      );
+    } else {
+      const linecap = s.tool === "marker" ? "square" : "round";
+      paths.push(
+        `  <path d="${dParts.join(" ")}" fill="none" stroke="${s.color}" stroke-width="${s.width}" stroke-opacity="${s.opacity}" stroke-linecap="${linecap}" stroke-linejoin="round" />`
+      );
+    }
   }
 
   return [

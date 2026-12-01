@@ -1,9 +1,10 @@
 import { setIcon } from "obsidian";
-import { COPIC_PALETTE, ToolSlot, Viewport } from "./types";
+import { BrushType, COPIC_PALETTE, generateId, PenPreset, ToolSlot, Viewport } from "./types";
 
 export interface SketchUICallbacks {
   onSelectTool: (slot: ToolSlot) => void;
-  onToolUpdated: (slot: ToolSlot) => void;
+  onToolUpdated: (slot: ToolSlot, allSlots: ToolSlot[]) => void;
+  onPresetsUpdated: (presets: PenPreset[]) => void;
   onUndo: () => void;
   onRedo: () => void;
   onTogglePalmRejection: () => boolean;
@@ -13,6 +14,8 @@ export interface SketchUICallbacks {
   onExportSVG: () => void;
   onSelectionColor: (color: string) => void;
   onSelectionWidthScale: (factor: number) => void;
+  onSelectionBringFront: () => void;
+  onSelectionSendBack: () => void;
   onSelectionDuplicate: () => void;
   onSelectionDelete: () => void;
   onSelectionClear: () => void;
@@ -22,6 +25,7 @@ const TOOL_ICONS: Record<ToolSlot["kind"], string> = {
   pen: "pen-tool",
   pencil: "pencil",
   marker: "highlighter",
+  fill: "paint-bucket",
   eraser: "eraser",
   lasso: "lasso",
 };
@@ -44,6 +48,7 @@ function blockSidebarSwipe(el: HTMLElement): void {
 export class SketchOverlayUI {
   private container: HTMLElement;
   private slots: ToolSlot[];
+  private presets: PenPreset[];
   private activeIndex = 0;
   private callbacks: SketchUICallbacks;
   private wheelSide: "left" | "right";
@@ -69,16 +74,17 @@ export class SketchOverlayUI {
   constructor(
     container: HTMLElement,
     slots: ToolSlot[],
+    presets: PenPreset[],
     wheelSide: "left" | "right",
     palmRejection: boolean,
     callbacks: SketchUICallbacks
   ) {
     this.container = container;
     this.slots = slots.map((s) => ({ ...s }));
+    this.presets = presets.map((p) => ({ ...p }));
     this.wheelSide = wheelSide;
     this.callbacks = callbacks;
 
-    // Prevent Obsidian Mobile swipe-to-open sidebars anywhere inside the sketch view
     blockSidebarSwipe(this.container);
 
     this.buildTopBar(palmRejection);
@@ -126,7 +132,7 @@ export class SketchOverlayUI {
 
   updateSelectionCount(count: number): void {
     if (count > 0) {
-      this.selectionCountEl.setText(`${count} 本選択`);
+      this.selectionCountEl.setText(`${count} 個選択`);
       this.selectionBarEl.removeClass("is-hidden");
     } else {
       this.selectionBarEl.addClass("is-hidden");
@@ -143,6 +149,13 @@ export class SketchOverlayUI {
       this.toastEl.removeClass("is-visible");
       this.toastTimer = null;
     }, 1200);
+  }
+
+  private notifyToolChanged(slot: ToolSlot): void {
+    this.callbacks.onToolUpdated(
+      slot,
+      this.slots.map((s) => ({ ...s }))
+    );
   }
 
   private buildTopBar(initialPalmRejection: boolean): void {
@@ -229,15 +242,15 @@ export class SketchOverlayUI {
 
     const hub = this.wheelEl.createEl("button", {
       cls: "isketch-wheel-hub",
-      attr: { "aria-label": "ブラシ・色・太さを調整" },
+      attr: { "aria-label": "ブラシ・プリセット・色・太さを調整" },
     });
     this.centerDotEl = hub.createDiv({ cls: "isketch-wheel-hub-dot" });
     hub.addEventListener("click", () => this.toggleInspector());
 
     const total = this.slots.length;
-    const startDeg = this.wheelSide === "left" ? -68 : 248;
-    const endDeg = this.wheelSide === "left" ? 68 : 112;
-    const radius = 74;
+    const startDeg = this.wheelSide === "left" ? -78 : 258;
+    const endDeg = this.wheelSide === "left" ? 78 : 102;
+    const radius = total >= 6 ? 84 : 74;
 
     this.slots.forEach((slot, i) => {
       const t = total > 1 ? i / (total - 1) : 0.5;
@@ -248,7 +261,7 @@ export class SketchOverlayUI {
 
       const btn = this.wheelEl.createEl("button", {
         cls: "isketch-wheel-slot",
-        attr: { "aria-label": `${slot.label} (${i + 1})` },
+        attr: { "aria-label": `${slot.label} (${i + 1})`, title: `${slot.label} (${i + 1})` },
       });
       btn.style.setProperty("--tx", `${x.toFixed(1)}px`);
       btn.style.setProperty("--ty", `${y.toFixed(1)}px`);
@@ -256,7 +269,7 @@ export class SketchOverlayUI {
       btn.style.setProperty("--push-y", `${(Math.sin(rad) * 14).toFixed(1)}px`);
 
       const iconWrap = btn.createDiv({ cls: "isketch-wheel-slot-icon" });
-      setIcon(iconWrap, TOOL_ICONS[slot.kind]);
+      setIcon(iconWrap, slot.icon ?? TOOL_ICONS[slot.kind]);
       btn.createDiv({ cls: "isketch-wheel-slot-swatch" });
 
       btn.addEventListener("click", () => this.selectToolByIndex(i));
@@ -276,7 +289,8 @@ export class SketchOverlayUI {
     });
 
     this.centerDotEl.style.backgroundColor = active.color;
-    const dotSize = Math.min(28, Math.max(8, active.width * 1.4));
+    const dotSize =
+      active.kind === "fill" ? 24 : Math.min(28, Math.max(8, active.width * 1.4));
     this.centerDotEl.style.width = `${dotSize}px`;
     this.centerDotEl.style.height = `${dotSize}px`;
     this.centerDotEl.style.opacity = String(Math.max(0.35, active.opacity));
@@ -319,28 +333,52 @@ export class SketchOverlayUI {
       return;
     }
 
-    // Width slider
-    this.createSlider(
-      `太さ`,
-      `${slot.width.toFixed(1)}`,
-      slot.kind === "marker" || slot.kind === "eraser" ? 4 : 0.8,
-      slot.kind === "marker" || slot.kind === "eraser" ? 48 : 24,
-      0.4,
-      slot.width,
-      (val, labelEl) => {
-        slot.width = val;
-        labelEl.setText(`太さ: ${slot.width.toFixed(1)}`);
-        this.refreshWheelState();
-        this.callbacks.onToolUpdated(slot);
-      }
-    );
-
     if (slot.kind === "eraser") {
+      this.createSlider(
+        `太さ`,
+        `${slot.width.toFixed(1)}`,
+        4,
+        48,
+        0.5,
+        slot.width,
+        (val, labelEl) => {
+          slot.width = val;
+          labelEl.setText(`太さ: ${slot.width.toFixed(1)}`);
+          this.refreshWheelState();
+          this.notifyToolChanged(slot);
+        }
+      );
       this.inspectorEl.createDiv({
         cls: "isketch-inspector-hint",
-        text: "なぞった部分だけを綺麗に切り抜きます（部分消しゴム）。",
+        text: "なぞった部分だけを綺麗に切り抜きます（範囲塗りは輪郭をなぞると消えます）。",
       });
       return;
+    }
+
+    // ---- Presets section (for pen / marker / fill) ----
+    this.buildPresetSection(slot);
+
+    // Width slider (not needed for Fill)
+    if (slot.kind !== "fill") {
+      this.createSlider(
+        `太さ`,
+        `${slot.width.toFixed(1)}`,
+        slot.kind === "marker" ? 4 : 0.8,
+        slot.kind === "marker" ? 48 : 24,
+        0.4,
+        slot.width,
+        (val, labelEl) => {
+          slot.width = val;
+          labelEl.setText(`太さ: ${slot.width.toFixed(1)}`);
+          this.refreshWheelState();
+          this.notifyToolChanged(slot);
+        }
+      );
+    } else {
+      this.inspectorEl.createDiv({
+        cls: "isketch-inspector-hint",
+        text: "描いた軌跡を自動で閉じて、常に奥のレイヤー（線の下）に塗りつぶします。",
+      });
     }
 
     // Opacity slider
@@ -355,7 +393,7 @@ export class SketchOverlayUI {
         slot.opacity = val;
         labelEl.setText(`不透明度: ${Math.round(slot.opacity * 100)}%`);
         this.refreshWheelState();
-        this.callbacks.onToolUpdated(slot);
+        this.notifyToolChanged(slot);
       }
     );
 
@@ -370,24 +408,26 @@ export class SketchOverlayUI {
       (val, labelEl) => {
         slot.smoothing = val;
         labelEl.setText(`平滑化: ${Math.round(slot.smoothing * 100)}%`);
-        this.callbacks.onToolUpdated(slot);
+        this.notifyToolChanged(slot);
       }
     );
 
-    // Pressure sensitivity slider
-    this.createSlider(
-      `筆圧感度`,
-      `${Math.round(slot.pressureSensitivity * 100)}%`,
-      0,
-      1.0,
-      0.05,
-      slot.pressureSensitivity,
-      (val, labelEl) => {
-        slot.pressureSensitivity = val;
-        labelEl.setText(`筆圧感度: ${Math.round(slot.pressureSensitivity * 100)}%`);
-        this.callbacks.onToolUpdated(slot);
-      }
-    );
+    // Pressure sensitivity slider (not needed for Fill)
+    if (slot.kind !== "fill") {
+      this.createSlider(
+        `筆圧感度`,
+        `${Math.round(slot.pressureSensitivity * 100)}%`,
+        0,
+        1.0,
+        0.05,
+        slot.pressureSensitivity,
+        (val, labelEl) => {
+          slot.pressureSensitivity = val;
+          labelEl.setText(`筆圧感度: ${Math.round(slot.pressureSensitivity * 100)}%`);
+          this.notifyToolChanged(slot);
+        }
+      );
+    }
 
     // COPIC-inspired color grid
     const grid = this.inspectorEl.createDiv({ cls: "isketch-color-grid" });
@@ -402,7 +442,7 @@ export class SketchOverlayUI {
         slot.color = item.hex;
         this.refreshWheelState();
         this.rebuildInspectorBody();
-        this.callbacks.onToolUpdated(slot);
+        this.notifyToolChanged(slot);
       });
     }
 
@@ -416,8 +456,80 @@ export class SketchOverlayUI {
     picker.addEventListener("input", () => {
       slot.color = picker.value;
       this.refreshWheelState();
-      this.callbacks.onToolUpdated(slot);
+      this.notifyToolChanged(slot);
     });
+  }
+
+  private buildPresetSection(slot: ToolSlot): void {
+    const section = this.inspectorEl.createDiv({ cls: "isketch-presets-section" });
+    const topRow = section.createDiv({ cls: "isketch-presets-header" });
+    topRow.createSpan({ text: "プリセット", cls: "isketch-presets-label" });
+
+    const saveBtn = topRow.createEl("button", {
+      cls: "isketch-preset-save-btn",
+      text: "＋ 今を保存",
+      attr: { "aria-label": "現在の設定をプリセットに追加" },
+    });
+    saveBtn.addEventListener("click", () => {
+      const defaultName =
+        slot.kind === "fill"
+          ? `塗り ${Math.round(slot.opacity * 100)}%`
+          : `${slot.label} ${slot.width.toFixed(1)}`;
+      const newPreset: PenPreset = {
+        id: generateId(),
+        name: defaultName,
+        kind: slot.kind as BrushType,
+        color: slot.color,
+        width: slot.width,
+        opacity: slot.opacity,
+        smoothing: slot.smoothing,
+        pressureSensitivity: slot.pressureSensitivity,
+      };
+      this.presets.push(newPreset);
+      this.callbacks.onPresetsUpdated(this.presets.map((p) => ({ ...p })));
+      this.rebuildInspectorBody();
+      this.showToast(`プリセット保存: ${defaultName}`);
+    });
+
+    // Show presets matching current tool category (fill shows fill presets, pen/marker shows pen/marker)
+    const relevant = this.presets.filter((p) =>
+      slot.kind === "fill" ? p.kind === "fill" : p.kind !== "fill"
+    );
+
+    const list = section.createDiv({ cls: "isketch-presets-list" });
+    for (const preset of relevant) {
+      const chip = list.createDiv({ cls: "isketch-preset-chip" });
+      const applyBtn = chip.createEl("button", {
+        cls: "isketch-preset-apply",
+        attr: { title: `${preset.name} を適用` },
+      });
+      const dot = applyBtn.createSpan({ cls: "isketch-preset-dot" });
+      dot.style.backgroundColor = preset.color;
+      dot.style.opacity = String(Math.max(0.35, preset.opacity));
+      applyBtn.createSpan({ text: preset.name });
+      applyBtn.addEventListener("click", () => {
+        slot.color = preset.color;
+        slot.width = preset.width;
+        slot.opacity = preset.opacity;
+        slot.smoothing = preset.smoothing;
+        slot.pressureSensitivity = preset.pressureSensitivity;
+        this.refreshWheelState();
+        this.rebuildInspectorBody();
+        this.notifyToolChanged(slot);
+        this.showToast(`適用: ${preset.name}`);
+      });
+
+      const delBtn = chip.createEl("button", {
+        cls: "isketch-preset-del",
+        text: "×",
+        attr: { "aria-label": `${preset.name} を削除` },
+      });
+      delBtn.addEventListener("click", () => {
+        this.presets = this.presets.filter((p) => p.id !== preset.id);
+        this.callbacks.onPresetsUpdated(this.presets.map((p) => ({ ...p })));
+        this.rebuildInspectorBody();
+      });
+    }
   }
 
   private createSlider(
@@ -455,10 +567,10 @@ export class SketchOverlayUI {
 
     this.selectionCountEl = this.selectionBarEl.createSpan({
       cls: "isketch-selection-count",
-      text: "0 本選択",
+      text: "0 個選択",
     });
 
-    const quickColors = ["#1e1f22", "#1d4e89", "#2f7d4c", "#dc2626", "#ea580c", "#eab308", "#7c3aed"];
+    const quickColors = ["#1e1f22", "#1d4e89", "#38d9e8", "#2f7d4c", "#dc2626", "#ea580c", "#eab308"];
     const colorRow = this.selectionBarEl.createDiv({ cls: "isketch-selection-colors" });
     for (const hex of quickColors) {
       const btn = colorRow.createEl("button", {
@@ -486,6 +598,12 @@ export class SketchOverlayUI {
       btn.addEventListener("click", onClick);
     };
 
+    addActionBtn("arrow-up-to-line", "上へ", "上の層（前面）へ移動", "", () =>
+      this.callbacks.onSelectionBringFront()
+    );
+    addActionBtn("arrow-down-to-line", "下へ", "下の層（背面）へ移動", "", () =>
+      this.callbacks.onSelectionSendBack()
+    );
     addActionBtn("minus", "細", "線を細くする", "", () =>
       this.callbacks.onSelectionWidthScale(0.8)
     );

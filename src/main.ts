@@ -3,7 +3,9 @@ import { InfiniteSketchSettingTab } from "./settings";
 import { InfiniteSketchView, VIEW_TYPE_INFINITE_SKETCH } from "./sketchView";
 import {
   createEmptyDocument,
+  DEFAULT_PRESETS,
   DEFAULT_SETTINGS,
+  DEFAULT_TOOL_SLOTS,
   InfiniteSketchSettings,
   serializeSketchFile,
 } from "./types";
@@ -111,7 +113,18 @@ export default class InfiniteSketchPlugin extends Plugin {
   }
 
   async loadSettings(): Promise<void> {
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    const loaded = (await this.loadData()) ?? {};
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, loaded);
+    // Ensure v0.4 6-slot wheel & presets exist when upgrading from earlier versions
+    if (
+      !Array.isArray(this.settings.toolSlots) ||
+      this.settings.toolSlots.length !== DEFAULT_TOOL_SLOTS.length
+    ) {
+      this.settings.toolSlots = DEFAULT_TOOL_SLOTS.map((s) => ({ ...s }));
+    }
+    if (!Array.isArray(this.settings.presets) || this.settings.presets.length === 0) {
+      this.settings.presets = DEFAULT_PRESETS.map((p) => ({ ...p }));
+    }
   }
 
   async saveSettings(): Promise<void> {

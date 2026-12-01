@@ -1,4 +1,4 @@
-export type BrushType = "pen" | "pencil" | "marker";
+export type BrushType = "pen" | "pencil" | "marker" | "fill";
 export type ToolKind = BrushType | "eraser" | "lasso";
 export type BackgroundStyle = "paper" | "grid" | "dot" | "dark" | "dark-grid";
 
@@ -14,8 +14,10 @@ export interface Stroke {
   color: string;
   width: number;
   opacity: number;
-  /** 0 = constant width, 1 = strong pressure variation (optional for v0.1 backward compat) */
+  /** 0 = constant width, 1 = strong pressure variation */
   pressureSensitivity?: number;
+  /** Rendering layer: 0 = background fill layer, 1 = normal ink layer */
+  layer?: number;
   points: StrokePoint[];
   bbox: BBox;
 }
@@ -43,12 +45,24 @@ export interface ToolSlot {
   id: string;
   kind: ToolKind;
   label: string;
+  icon?: string;
   color: string;
   width: number;
   opacity: number;
   /** 0 = raw input, 1 = heavy smoothing */
   smoothing: number;
   /** 0 = no pressure effect, 1 = maximum pressure sensitivity */
+  pressureSensitivity: number;
+}
+
+export interface PenPreset {
+  id: string;
+  name: string;
+  kind: BrushType;
+  color: string;
+  width: number;
+  opacity: number;
+  smoothing: number;
   pressureSensitivity: number;
 }
 
@@ -59,16 +73,9 @@ export interface InfiniteSketchSettings {
   wheelSide: "left" | "right";
   twoFingerUndo: boolean;
   rotationSnap: boolean;
+  toolSlots: ToolSlot[];
+  presets: PenPreset[];
 }
-
-export const DEFAULT_SETTINGS: InfiniteSketchSettings = {
-  defaultFolder: "",
-  defaultBackground: "paper",
-  palmRejection: true,
-  wheelSide: "left",
-  twoFingerUndo: true,
-  rotationSnap: true,
-};
 
 /** COPIC-inspired calm sketching palette */
 export const COPIC_PALETTE: { name: string; hex: string }[] = [
@@ -78,6 +85,7 @@ export const COPIC_PALETTE: { name: string; hex: string }[] = [
   { name: "Paper White", hex: "#f8f7f2" },
   { name: "Prussian Blue", hex: "#1d4e89" },
   { name: "Sky Blue", hex: "#3b82f6" },
+  { name: "Cyan Fill", hex: "#38d9e8" },
   { name: "Teal", hex: "#0d9488" },
   { name: "Forest Green", hex: "#2f7d4c" },
   { name: "Olive", hex: "#84a92c" },
@@ -87,44 +95,58 @@ export const COPIC_PALETTE: { name: string; hex: string }[] = [
   { name: "Rose", hex: "#e11d74" },
   { name: "Violet", hex: "#7c3aed" },
   { name: "Sepia", hex: "#7c4a2d" },
-  { name: "Sand", hex: "#d4a373" },
 ];
 
 export const DEFAULT_TOOL_SLOTS: ToolSlot[] = [
   {
-    id: "slot-pen",
+    id: "slot-fixed-pen",
     kind: "pen",
-    label: "ペン",
+    label: "固定ペン",
+    icon: "pen-line",
     color: "#1e1f22",
-    width: 3.0,
+    width: 2.6,
     opacity: 1.0,
-    smoothing: 0.2,
-    pressureSensitivity: 0.75,
+    smoothing: 0.18,
+    pressureSensitivity: 0.0,
   },
   {
-    id: "slot-pencil",
-    kind: "pencil",
-    label: "鉛筆",
-    color: "#4a4a4f",
-    width: 2.2,
-    opacity: 0.72,
-    smoothing: 0.12,
-    pressureSensitivity: 0.65,
+    id: "slot-g-pen",
+    kind: "pen",
+    label: "Gペン",
+    icon: "pen-tool",
+    color: "#1e1f22",
+    width: 3.6,
+    opacity: 1.0,
+    smoothing: 0.22,
+    pressureSensitivity: 0.9,
   },
   {
     id: "slot-marker",
     kind: "marker",
     label: "マーカー",
+    icon: "highlighter",
     color: "#eab308",
     width: 16.0,
     opacity: 0.35,
-    smoothing: 0.3,
-    pressureSensitivity: 0.15,
+    smoothing: 0.28,
+    pressureSensitivity: 0.1,
+  },
+  {
+    id: "slot-fill",
+    kind: "fill",
+    label: "範囲塗り",
+    icon: "paint-bucket",
+    color: "#38d9e8",
+    width: 2.0,
+    opacity: 0.85,
+    smoothing: 0.25,
+    pressureSensitivity: 0.0,
   },
   {
     id: "slot-eraser",
     kind: "eraser",
     label: "消しゴム",
+    icon: "eraser",
     color: "#ef4444",
     width: 18.0,
     opacity: 1.0,
@@ -135,6 +157,7 @@ export const DEFAULT_TOOL_SLOTS: ToolSlot[] = [
     id: "slot-lasso",
     kind: "lasso",
     label: "選択",
+    icon: "lasso",
     color: "#3b82f6",
     width: 2.0,
     opacity: 1.0,
@@ -142,6 +165,80 @@ export const DEFAULT_TOOL_SLOTS: ToolSlot[] = [
     pressureSensitivity: 0,
   },
 ];
+
+export const DEFAULT_PRESETS: PenPreset[] = [
+  {
+    id: "preset-fine-fixed",
+    name: "極細ミリペン",
+    kind: "pen",
+    color: "#1e1f22",
+    width: 1.6,
+    opacity: 1.0,
+    smoothing: 0.15,
+    pressureSensitivity: 0.0,
+  },
+  {
+    id: "preset-gpen-ink",
+    name: "Gペン強弱",
+    kind: "pen",
+    color: "#1e1f22",
+    width: 4.0,
+    opacity: 1.0,
+    smoothing: 0.22,
+    pressureSensitivity: 0.95,
+  },
+  {
+    id: "preset-red-memo",
+    name: "赤ペン注釈",
+    kind: "pen",
+    color: "#dc2626",
+    width: 2.4,
+    opacity: 1.0,
+    smoothing: 0.18,
+    pressureSensitivity: 0.0,
+  },
+  {
+    id: "preset-blue-rough",
+    name: "水色下描き",
+    kind: "pen",
+    color: "#3b82f6",
+    width: 2.4,
+    opacity: 0.45,
+    smoothing: 0.2,
+    pressureSensitivity: 0.5,
+  },
+  {
+    id: "preset-shadow-fill",
+    name: "影塗りグレー",
+    kind: "fill",
+    color: "#5a5753",
+    width: 2.0,
+    opacity: 0.28,
+    smoothing: 0.25,
+    pressureSensitivity: 0.0,
+  },
+  {
+    id: "preset-cyan-fill",
+    name: "水色ベタ塗り",
+    kind: "fill",
+    color: "#38d9e8",
+    width: 2.0,
+    opacity: 0.85,
+    smoothing: 0.25,
+    pressureSensitivity: 0.0,
+  },
+];
+
+export const DEFAULT_SETTINGS: InfiniteSketchSettings = {
+  defaultFolder: "",
+  defaultBackground: "paper",
+  palmRejection: true,
+  wheelSide: "left",
+  twoFingerUndo: true,
+  rotationSnap: true,
+  toolSlots: DEFAULT_TOOL_SLOTS.map((s) => ({ ...s })),
+  presets: DEFAULT_PRESETS.map((p) => ({ ...p })),
+};
 
 export function createEmptyDocument(background: BackgroundStyle = "paper"): VecSketchDocument {
   return {
@@ -155,6 +252,11 @@ export function createEmptyDocument(background: BackgroundStyle = "paper"): VecS
 
 export function generateId(): string {
   return "s_" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+}
+
+export function getStrokeLayer(stroke: Stroke): number {
+  if (typeof stroke.layer === "number") return stroke.layer;
+  return stroke.tool === "fill" ? 0 : 1;
 }
 
 /**

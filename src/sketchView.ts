@@ -68,12 +68,21 @@ export class InfiniteSketchView extends TextFileView {
 
     this.ui = new SketchOverlayUI(
       root,
-      DEFAULT_TOOL_SLOTS,
+      this.plugin.settings.toolSlots,
+      this.plugin.settings.presets,
       this.plugin.settings.wheelSide,
       this.plugin.settings.palmRejection,
       {
         onSelectTool: (slot) => this.controller?.setActiveTool(slot),
-        onToolUpdated: (slot) => this.controller?.setActiveTool(slot),
+        onToolUpdated: (slot, allSlots) => {
+          this.controller?.setActiveTool(slot);
+          this.plugin.settings.toolSlots = allSlots;
+          void this.plugin.saveSettings();
+        },
+        onPresetsUpdated: (presets) => {
+          this.plugin.settings.presets = presets;
+          void this.plugin.saveSettings();
+        },
         onUndo: () => this.controller?.undo(),
         onRedo: () => this.controller?.redo(),
         onTogglePalmRejection: () => {
@@ -90,6 +99,8 @@ export class InfiniteSketchView extends TextFileView {
         onExportSVG: () => void this.exportSVG(),
         onSelectionColor: (c) => this.controller?.updateSelectedColor(c),
         onSelectionWidthScale: (f) => this.controller?.scaleSelectedWidth(f),
+        onSelectionBringFront: () => this.controller?.bringSelectedToFront(),
+        onSelectionSendBack: () => this.controller?.sendSelectedToBack(),
         onSelectionDuplicate: () => this.controller?.duplicateSelected(),
         onSelectionDelete: () => this.controller?.deleteSelected(),
         onSelectionClear: () => this.controller?.clearSelection(),

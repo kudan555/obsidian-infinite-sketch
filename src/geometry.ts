@@ -1,4 +1,4 @@
-import { BBox, generateId, Stroke, StrokePoint, Viewport } from "./types";
+import { BBox, generateId, getStrokeLayer, Stroke, StrokePoint, Viewport } from "./types";
 
 export interface Point2D {
   x: number;
@@ -147,6 +147,18 @@ export function sliceStrokeByCircle(
   const pts = stroke.points;
   if (pts.length === 0) return null;
   const rSq = r * r;
+
+  // Fill polygon: erase whole fill shape if eraser touches its boundary
+  if (stroke.tool === "fill") {
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) % pts.length];
+      if (pointToSegmentDistSq(cx, cy, a[0], a[1], b[0], b[1]) <= rSq) {
+        return [];
+      }
+    }
+    return null;
+  }
 
   // Single point stroke
   if (pts.length === 1) {
@@ -337,8 +349,12 @@ export function findNearestStroke(
   wy: number,
   maxDist: number
 ): Stroke | null {
-  for (let i = strokes.length - 1; i >= 0; i--) {
-    const s = strokes[i];
+  // Check higher layers first so ink lines are picked before background fills
+  const ordered = strokes
+    .map((s, idx) => ({ s, idx, layer: getStrokeLayer(s) }))
+    .sort((a, b) => (b.layer !== a.layer ? b.layer - a.layer : b.idx - a.idx));
+
+  for (const { s } of ordered) {
     const r = maxDist + s.width * 0.5;
     if (
       wx + r < s.bbox[0] ||
@@ -348,8 +364,12 @@ export function findNearestStroke(
     ) {
       continue;
     }
-    const rSq = r * r;
     const pts = s.points;
+    if (s.tool === "fill" && pts.length >= 3) {
+      const poly = pts.map((p) => ({ x: p[0], y: p[1] }));
+      if (pointInPolygon(wx, wy, poly)) return s;
+    }
+    const rSq = r * r;
     if (pts.length === 1) {
       const dx = wx - pts[0][0];
       const dy = wy - pts[0][1];

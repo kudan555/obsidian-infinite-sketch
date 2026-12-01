@@ -24,6 +24,7 @@ import {
   BackgroundStyle,
   BrushType,
   generateId,
+  getStrokeLayer,
   InfiniteSketchSettings,
   Stroke,
   StrokePoint,
@@ -363,20 +364,22 @@ export class CanvasController {
       return;
     }
 
-    // Brush drawing (pen / pencil / marker)
+    // Brush drawing (pen / marker / fill)
     const pressure = this.extractPressure(e);
     this.smoothX = world.x;
     this.smoothY = world.y;
     this.smoothP = pressure;
 
     const pt: StrokePoint = [round2(world.x), round2(world.y), round2(pressure)];
+    const kind = this.activeTool.kind as BrushType;
     this.activeStroke = {
       id: generateId(),
-      tool: this.activeTool.kind as BrushType,
+      tool: kind,
       color: this.activeTool.color,
       width: this.activeTool.width,
       opacity: this.activeTool.opacity,
       pressureSensitivity: this.activeTool.pressureSensitivity,
+      layer: kind === "fill" ? 0 : 1,
       points: [pt],
       bbox: computeBBox([pt], this.activeTool.width),
     };
@@ -564,10 +567,17 @@ export class CanvasController {
       const smoothing = Math.min(1, Math.max(0, this.activeTool.smoothing));
       const simplifyDist = (0.15 + smoothing * 0.75) / this.doc.viewport.zoom;
       const simplified = simplifyPoints(this.activeStroke.points, simplifyDist);
-      this.activeStroke.points = simplified;
-      this.activeStroke.bbox = computeBBox(simplified, this.activeStroke.width);
       const finished = this.activeStroke;
       this.activeStroke = null;
+
+      // Ignore accidental tiny taps for Fill tool
+      if (finished.tool === "fill" && simplified.length < 3) {
+        this.requestRender();
+        return;
+      }
+
+      finished.points = simplified;
+      finished.bbox = computeBBox(simplified, finished.tool === "fill" ? 2 : finished.width);
       this.doc.strokes.push(finished);
       this.history.push(createAddStrokesCommand([finished]));
       this.notifyChange();
@@ -942,16 +952,18 @@ export class CanvasController {
       return;
     }
 
-    if (e.key >= "1" && e.key <= "5") {
+    if (e.key >= "1" && e.key <= "6") {
       this.callbacks.onToolIndexShortcut(parseInt(e.key, 10) - 1);
       return;
     }
     if (e.key.toLowerCase() === "p") {
       this.callbacks.onToolIndexShortcut(0);
+    } else if (e.key.toLowerCase() === "g") {
+      this.callbacks.onToolIndexShortcut(1);
     } else if (e.key.toLowerCase() === "e") {
-      this.callbacks.onToolIndexShortcut(3);
-    } else if (e.key.toLowerCase() === "l") {
       this.callbacks.onToolIndexShortcut(4);
+    } else if (e.key.toLowerCase() === "l") {
+      this.callbacks.onToolIndexShortcut(5);
     } else if (e.key === "0") {
       this.resetView();
     } else if (e.key.toLowerCase() === "f") {
@@ -1092,6 +1104,44 @@ export class CanvasController {
     this.clearSelection();
     this.notifyChange();
     this.requestRender();
+  }
+
+  bringSelectedToFront(): void {
+    if (this.selectedIds.size === 0) return;
+    const before = this.doc.strokes.map(cloneStroke);
+    const others = this.doc.strokes.filter((s) => !this.selectedIds.has(s.id));
+    const selected = this.doc.strokes.filter((s) => this.selectedIds.has(s.id));
+    const maxOtherLayer = others.reduce((m, s) => Math.max(m, getStrokeLayer(s)), 1);
+    const allAlreadyTop = selected.every((s) => getStrokeLayer(s) >= maxOtherLayer);
+    const targetLayer = allAlreadyTop ? maxOtherLayer + 1 : maxOtherLayer;
+
+    for (const s of selected) {
+      s.layer = targetLayer;
+    }
+    this.doc.strokes = [...others, ...selected];
+    this.history.push(createSnapshotReplaceCommand(before, this.doc.strokes));
+    this.notifyChange();
+    this.requestRender();
+    this.callbacks.onShowToast?.("上の層（前面）へ移動");
+  }
+
+  sendSelectedToBack(): void {
+    if (this.selectedIds.size === 0) return;
+    const before = this.doc.strokes.map(cloneStroke);
+    const others = this.doc.strokes.filter((s) => !this.selectedIds.has(s.id));
+    const selected = this.doc.strokes.filter((s) => this.selectedIds.has(s.id));
+    const minOtherLayer = others.reduce((m, s) => Math.min(m, getStrokeLayer(s)), 0);
+    const allAlreadyBottom = selected.every((s) => getStrokeLayer(s) <= minOtherLayer);
+    const targetLayer = allAlreadyBottom ? minOtherLayer - 1 : minOtherLayer;
+
+    for (const s of selected) {
+      s.layer = targetLayer;
+    }
+    this.doc.strokes = [...selected, ...others];
+    this.history.push(createSnapshotReplaceCommand(before, this.doc.strokes));
+    this.notifyChange();
+    this.requestRender();
+    this.callbacks.onShowToast?.("下の層（背面）へ移動");
   }
 
   resetView(): void {
