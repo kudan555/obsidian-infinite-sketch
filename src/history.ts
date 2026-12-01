@@ -85,3 +85,16 @@ export function createModifyStrokesCommand(
       strokes.map((s) => (afterMap.has(s.id) ? cloneStroke(afterMap.get(s.id)!) : s)),
   };
 }
+
+/** Used by slice eraser: replaces original strokes with split remaining pieces. */
+export function createSnapshotReplaceCommand(
+  beforeAll: Stroke[],
+  afterAll: Stroke[]
+): HistoryCommand {
+  const beforeSnap = beforeAll.map(cloneStroke);
+  const afterSnap = afterAll.map(cloneStroke);
+  return {
+    undo: () => beforeSnap.map(cloneStroke),
+    redo: () => afterSnap.map(cloneStroke),
+  };
+}

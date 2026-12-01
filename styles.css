@@ -224,6 +224,9 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+  max-height: 82%;
+  overflow-y: auto;
+  touch-action: none;
 }
 
 .isketch-inspector-left {
@@ -256,11 +259,15 @@
   flex-direction: column;
   gap: 4px;
   font-size: 12px;
+  touch-action: none;
 }
 
-.isketch-slider-row input[type="range"] {
+.isketch-slider-row input[type="range"],
+.isketch-range-input {
   width: 100%;
   accent-color: #3b82f6;
+  touch-action: none;
+  cursor: pointer;
 }
 
 .isketch-color-grid {

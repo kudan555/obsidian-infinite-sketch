@@ -1,14 +1,16 @@
-import { Notice, Plugin, TFolder } from "obsidian";
+import { MarkdownView, Notice, Plugin, TFile, TFolder, WorkspaceLeaf } from "obsidian";
 import { InfiniteSketchSettingTab } from "./settings";
 import { InfiniteSketchView, VIEW_TYPE_INFINITE_SKETCH } from "./sketchView";
 import {
   createEmptyDocument,
   DEFAULT_SETTINGS,
   InfiniteSketchSettings,
+  serializeSketchFile,
 } from "./types";
 
 export default class InfiniteSketchPlugin extends Plugin {
   settings: InfiniteSketchSettings = { ...DEFAULT_SETTINGS };
+  private convertingLeaves = new WeakSet<WorkspaceLeaf>();
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -18,7 +20,27 @@ export default class InfiniteSketchPlugin extends Plugin {
       (leaf) => new InfiniteSketchView(leaf, this)
     );
 
+    // Keep backward compatibility with v0.1 .vecsketch files
     this.registerExtensions(["vecsketch"], VIEW_TYPE_INFINITE_SKETCH);
+
+    // Auto-switch .vecsketch.md files opened in MarkdownView to InfiniteSketchView
+    this.registerEvent(
+      this.app.workspace.on("active-leaf-change", (leaf) => {
+        if (leaf) void this.maybeSwitchToSketchView(leaf);
+      })
+    );
+    this.registerEvent(
+      this.app.workspace.on("layout-change", () => {
+        this.app.workspace.iterateAllLeaves((leaf) => {
+          void this.maybeSwitchToSketchView(leaf);
+        });
+      })
+    );
+    this.app.workspace.onLayoutReady(() => {
+      this.app.workspace.iterateAllLeaves((leaf) => {
+        void this.maybeSwitchToSketchView(leaf);
+      });
+    });
 
     // Ribbon icon to create a new infinite sketch
     this.addRibbonIcon("pen-tool", "新規 Infinite Sketch を作成", () => {
@@ -63,6 +85,31 @@ export default class InfiniteSketchPlugin extends Plugin {
     this.addSettingTab(new InfiniteSketchSettingTab(this.app, this));
   }
 
+  private isSketchMarkdownFile(file: TFile | null): boolean {
+    if (!file || file.extension !== "md") return false;
+    if (file.path.toLowerCase().endsWith(".vecsketch.md")) return true;
+    const cache = this.app.metadataCache.getFileCache(file);
+    return cache?.frontmatter?.["infinite-sketch"] === true;
+  }
+
+  private async maybeSwitchToSketchView(leaf: WorkspaceLeaf): Promise<void> {
+    if (this.convertingLeaves.has(leaf)) return;
+    if (!(leaf.view instanceof MarkdownView)) return;
+    const file = leaf.view.file;
+    if (!this.isSketchMarkdownFile(file) || !file) return;
+
+    this.convertingLeaves.add(leaf);
+    try {
+      await leaf.setViewState({
+        type: VIEW_TYPE_INFINITE_SKETCH,
+        state: { file: file.path },
+        active: leaf === this.app.workspace.activeLeaf,
+      });
+    } finally {
+      this.convertingLeaves.delete(leaf);
+    }
+  }
+
   async loadSettings(): Promise<void> {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
   }
@@ -89,21 +136,28 @@ export default class InfiniteSketchPlugin extends Plugin {
     ].join("");
 
     let filePath = cleanFolder
-      ? `${cleanFolder}/Sketch_${stamp}.vecsketch`
-      : `Sketch_${stamp}.vecsketch`;
+      ? `${cleanFolder}/Sketch_${stamp}.vecsketch.md`
+      : `Sketch_${stamp}.vecsketch.md`;
 
     let counter = 1;
     while (this.app.vault.getAbstractFileByPath(filePath)) {
       filePath = cleanFolder
-        ? `${cleanFolder}/Sketch_${stamp}_${counter}.vecsketch`
-        : `Sketch_${stamp}_${counter}.vecsketch`;
+        ? `${cleanFolder}/Sketch_${stamp}_${counter}.vecsketch.md`
+        : `Sketch_${stamp}_${counter}.vecsketch.md`;
       counter++;
     }
 
     const doc = createEmptyDocument(this.settings.defaultBackground);
-    const created = await this.app.vault.create(filePath, JSON.stringify(doc));
+    const created = await this.app.vault.create(
+      filePath,
+      serializeSketchFile(doc, true)
+    );
     const leaf = this.app.workspace.getLeaf(false);
-    await leaf.openFile(created);
-    new Notice(`スケッチを作成しました: ${created.basename}`);
+    await leaf.setViewState({
+      type: VIEW_TYPE_INFINITE_SKETCH,
+      state: { file: created.path },
+      active: true,
+    });
+    new Notice(`スケッチを作成しました: ${created.basename.replace(/\.vecsketch$/i, "")}`);
   }
 }

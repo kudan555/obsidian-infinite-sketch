@@ -4,6 +4,7 @@ import { BackgroundStyle, Stroke, VecSketchDocument } from "./types";
 export interface RenderOverlayState {
   activeStroke: Stroke | null;
   selectedIds: Set<string>;
+  selectionDragOffset: Point2D | null;
   lassoPoints: Point2D[];
   eraserCursor: { x: number; y: number; radius: number } | null;
 }
@@ -51,40 +52,57 @@ export function renderCanvas(
     drawInfiniteGrid(ctx, visibleBBox, doc.gridSize || 40, vp.zoom, doc.background, theme.line);
   }
 
-  // 4. Draw origin subtle crosshair so user never gets lost
+  // 4. Draw subtle origin crosshair
   drawOriginMarker(ctx, vp.zoom, doc.background.startsWith("dark"));
 
-  // 5. Render visible strokes (viewport culling)
+  // 5. Render unselected visible strokes first
   const strokes = doc.strokes;
+  const hasSelection = overlay.selectedIds.size > 0;
+  const dragOff = overlay.selectionDragOffset;
+
   for (let i = 0; i < strokes.length; i++) {
     const s = strokes[i];
+    if (hasSelection && overlay.selectedIds.has(s.id)) continue;
     if (!bboxesOverlap(s.bbox, visibleBBox)) continue;
-    drawStroke(ctx, s, overlay.selectedIds.has(s.id));
+    drawStroke(ctx, s);
   }
 
-  // 6. Active in-progress stroke
-  if (overlay.activeStroke) {
-    drawStroke(ctx, overlay.activeStroke, false);
-  }
+  // 6. Render selected strokes in a single translated group (zero allocation during drag!)
+  if (hasSelection) {
+    ctx.save();
+    if (dragOff && (dragOff.x !== 0 || dragOff.y !== 0)) {
+      ctx.translate(dragOff.x, dragOff.y);
+    }
+    const selectedStrokes: Stroke[] = [];
+    for (let i = 0; i < strokes.length; i++) {
+      const s = strokes[i];
+      if (!overlay.selectedIds.has(s.id)) continue;
+      selectedStrokes.push(s);
+      drawStroke(ctx, s);
+    }
 
-  // 7. Selection bounding box
-  if (overlay.selectedIds.size > 0) {
-    const selectedStrokes = strokes.filter((s) => overlay.selectedIds.has(s.id));
+    // Lightweight selection bounding box (no expensive shadowBlur!)
     const selBox = combineBBoxes(selectedStrokes);
     if (selBox) {
       const pad = 8 / vp.zoom;
-      ctx.save();
+      const rx = selBox[0] - pad;
+      const ry = selBox[1] - pad;
+      const rw = selBox[2] - selBox[0] + pad * 2;
+      const rh = selBox[3] - selBox[1] + pad * 2;
+
+      ctx.fillStyle = "rgba(59, 130, 246, 0.06)";
+      ctx.fillRect(rx, ry, rw, rh);
       ctx.strokeStyle = "#3b82f6";
       ctx.lineWidth = 1.5 / vp.zoom;
       ctx.setLineDash([6 / vp.zoom, 4 / vp.zoom]);
-      ctx.strokeRect(
-        selBox[0] - pad,
-        selBox[1] - pad,
-        selBox[2] - selBox[0] + pad * 2,
-        selBox[3] - selBox[1] + pad * 2
-      );
-      ctx.restore();
+      ctx.strokeRect(rx, ry, rw, rh);
     }
+    ctx.restore();
+  }
+
+  // 7. Active in-progress stroke
+  if (overlay.activeStroke) {
+    drawStroke(ctx, overlay.activeStroke);
   }
 
   // 8. Lasso path
@@ -130,7 +148,6 @@ function drawInfiniteGrid(
   style: BackgroundStyle,
   color: string
 ): void {
-  // Adaptive step so grid stays readable at extreme zoom levels
   let step = baseGridSize;
   while (step * zoom < 18) step *= 2;
   while (step * zoom > 160) step /= 2;
@@ -144,7 +161,6 @@ function drawInfiniteGrid(
   if (style === "dot") {
     ctx.fillStyle = color;
     const r = Math.max(0.9 / zoom, 1.1 / zoom);
-    // Guard against excessive dots
     const cols = Math.ceil((endX - startX) / step);
     const rows = Math.ceil((endY - startY) / step);
     if (cols * rows < 12000) {
@@ -188,27 +204,29 @@ function drawOriginMarker(ctx: CanvasRenderingContext2D, zoom: number, dark: boo
 }
 
 /**
- * Draw a single vector stroke with pressure-sensitive smooth curves.
+ * Draw a single vector stroke using 1-pass variable-width ribbon polygon fill.
+ * Eliminates translucent segment overlap dots (especially on Pencil) and is much faster!
  */
-function drawStroke(ctx: CanvasRenderingContext2D, stroke: Stroke, isSelected: boolean): void {
+function drawStroke(ctx: CanvasRenderingContext2D, stroke: Stroke): void {
   const pts = stroke.points;
-  if (pts.length === 0) return;
+  const n = pts.length;
+  if (n === 0) return;
+
+  const sens =
+    stroke.pressureSensitivity !== undefined
+      ? stroke.pressureSensitivity
+      : stroke.tool === "marker"
+        ? 0.15
+        : 0.7;
 
   ctx.save();
-  ctx.lineCap = stroke.tool === "marker" ? "square" : "round";
-  ctx.lineJoin = "round";
   ctx.globalAlpha = stroke.opacity;
-  ctx.strokeStyle = stroke.color;
   ctx.fillStyle = stroke.color;
+  ctx.strokeStyle = stroke.color;
 
-  if (isSelected) {
-    ctx.shadowColor = "rgba(59, 130, 246, 0.7)";
-    ctx.shadowBlur = 8;
-  }
-
-  // Single tap dot
-  if (pts.length === 1) {
-    const r = Math.max(0.5, (stroke.width * getPressureScale(pts[0][2], stroke.tool)) / 2);
+  // Single dot
+  if (n === 1) {
+    const r = Math.max(0.3, (stroke.width * getPressureScale(pts[0][2], sens)) * 0.5);
     ctx.beginPath();
     ctx.arc(pts[0][0], pts[0][1], r, 0, Math.PI * 2);
     ctx.fill();
@@ -216,67 +234,88 @@ function drawStroke(ctx: CanvasRenderingContext2D, stroke: Stroke, isSelected: b
     return;
   }
 
-  // Marker: uniform width single continuous path (prevents alpha overlap banding!)
-  if (stroke.tool === "marker") {
+  // Constant width (marker or pressureSensitivity === 0): single fast stroke path
+  if (stroke.tool === "marker" || sens <= 0.02) {
+    ctx.lineCap = stroke.tool === "marker" ? "square" : "round";
+    ctx.lineJoin = "round";
     ctx.lineWidth = stroke.width;
     ctx.beginPath();
     ctx.moveTo(pts[0][0], pts[0][1]);
-    for (let i = 1; i < pts.length - 1; i++) {
+    for (let i = 1; i < n - 1; i++) {
       const mx = (pts[i][0] + pts[i + 1][0]) * 0.5;
       const my = (pts[i][1] + pts[i + 1][1]) * 0.5;
       ctx.quadraticCurveTo(pts[i][0], pts[i][1], mx, my);
     }
-    const last = pts[pts.length - 1];
-    ctx.lineTo(last[0], last[1]);
+    ctx.lineTo(pts[n - 1][0], pts[n - 1][1]);
     ctx.stroke();
     ctx.restore();
     return;
   }
 
-  // Pen & Pencil: pressure-sensitive smooth quadratic segments
-  let prevMidX = pts[0][0];
-  let prevMidY = pts[0][1];
+  // Variable-width 1-pass filled ribbon polygon (Pen & Pencil)
+  const leftX = new Float64Array(n);
+  const leftY = new Float64Array(n);
+  const rightX = new Float64Array(n);
+  const rightY = new Float64Array(n);
+  const radii = new Float64Array(n);
 
-  for (let i = 1; i < pts.length; i++) {
-    const pPrev = pts[i - 1];
-    const pCurr = pts[i];
-    const midX = (pPrev[0] + pCurr[0]) * 0.5;
-    const midY = (pPrev[1] + pCurr[1]) * 0.5;
-    const pressure = (pPrev[2] + pCurr[2]) * 0.5;
-    const w = Math.max(0.35, stroke.width * getPressureScale(pressure, stroke.tool));
+  let lastNx = 0;
+  let lastNy = 1;
 
-    ctx.lineWidth = w;
-    if (stroke.tool === "pencil") {
-      // Pencil modulates opacity subtly with pressure for graphite feel
-      ctx.globalAlpha = stroke.opacity * (0.45 + 0.55 * Math.min(1, Math.max(0.1, pressure)));
+  for (let i = 0; i < n; i++) {
+    const prev = pts[i > 0 ? i - 1 : 0];
+    const next = pts[i < n - 1 ? i + 1 : n - 1];
+    const tx = next[0] - prev[0];
+    const ty = next[1] - prev[1];
+    const len = Math.hypot(tx, ty);
+    if (len > 1e-5) {
+      lastNx = -ty / len;
+      lastNy = tx / len;
     }
-    ctx.beginPath();
-    ctx.moveTo(prevMidX, prevMidY);
-    ctx.quadraticCurveTo(pPrev[0], pPrev[1], midX, midY);
-    ctx.stroke();
-
-    prevMidX = midX;
-    prevMidY = midY;
+    const r = Math.max(0.25, stroke.width * getPressureScale(pts[i][2], sens) * 0.5);
+    radii[i] = r;
+    leftX[i] = pts[i][0] + lastNx * r;
+    leftY[i] = pts[i][1] + lastNy * r;
+    rightX[i] = pts[i][0] - lastNx * r;
+    rightY[i] = pts[i][1] - lastNy * r;
   }
 
-  // Final tail segment
-  const last = pts[pts.length - 1];
-  ctx.lineWidth = Math.max(0.35, stroke.width * getPressureScale(last[2], stroke.tool));
   ctx.beginPath();
-  ctx.moveTo(prevMidX, prevMidY);
-  ctx.lineTo(last[0], last[1]);
-  ctx.stroke();
+  // Start cap (semicircle around pts[0])
+  const startAngle = Math.atan2(leftY[0] - pts[0][1], leftX[0] - pts[0][0]);
+  ctx.arc(pts[0][0], pts[0][1], radii[0], startAngle + Math.PI, startAngle, false);
+
+  // Left outline forward
+  for (let i = 1; i < n - 1; i++) {
+    const mx = (leftX[i] + leftX[i + 1]) * 0.5;
+    const my = (leftY[i] + leftY[i + 1]) * 0.5;
+    ctx.quadraticCurveTo(leftX[i], leftY[i], mx, my);
+  }
+  ctx.lineTo(leftX[n - 1], leftY[n - 1]);
+
+  // End cap (semicircle around pts[n-1])
+  const endAngle = Math.atan2(leftY[n - 1] - pts[n - 1][1], leftX[n - 1] - pts[n - 1][0]);
+  ctx.arc(pts[n - 1][0], pts[n - 1][1], radii[n - 1], endAngle, endAngle + Math.PI, false);
+
+  // Right outline backward
+  for (let i = n - 2; i > 0; i--) {
+    const mx = (rightX[i] + rightX[i - 1]) * 0.5;
+    const my = (rightY[i] + rightY[i - 1]) * 0.5;
+    ctx.quadraticCurveTo(rightX[i], rightY[i], mx, my);
+  }
+  ctx.lineTo(rightX[0], rightY[0]);
+  ctx.closePath();
+  ctx.fill();
 
   ctx.restore();
 }
 
-function getPressureScale(pressure: number, tool: Stroke["tool"]): number {
+function getPressureScale(pressure: number, sensitivity: number): number {
   const p = Math.min(1, Math.max(0.05, pressure));
-  if (tool === "pencil") {
-    return 0.55 + 0.75 * p;
-  }
-  // Pen: expressive pressure curve
-  return 0.35 + 1.15 * Math.pow(p, 0.85);
+  const s = Math.min(1, Math.max(0, sensitivity));
+  // At sensitivity = 0 => 1.0 (uniform). At sensitivity = 1 => 0.25 .. 1.65
+  const pressureCurve = 0.25 + 1.4 * Math.pow(p, 0.85);
+  return 1 - s + s * pressureCurve;
 }
 
 /** Export document strokes to a clean standalone SVG string. */

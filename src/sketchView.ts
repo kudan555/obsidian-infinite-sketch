@@ -6,6 +6,8 @@ import { SketchOverlayUI } from "./toolWheel";
 import {
   createEmptyDocument,
   DEFAULT_TOOL_SLOTS,
+  parseSketchFile,
+  serializeSketchFile,
   VecSketchDocument,
 } from "./types";
 
@@ -29,7 +31,8 @@ export class InfiniteSketchView extends TextFileView {
   }
 
   getDisplayText(): string {
-    return this.file ? this.file.basename : "Infinite Sketch";
+    if (!this.file) return "Infinite Sketch";
+    return this.file.basename.replace(/\.vecsketch$/i, "");
   }
 
   getIcon(): string {
@@ -38,21 +41,12 @@ export class InfiniteSketchView extends TextFileView {
 
   getViewData(): string {
     const current = this.controller ? this.controller.getDocument() : this.doc;
-    return JSON.stringify(current);
+    const isMd = this.file?.extension === "md";
+    return serializeSketchFile(current, isMd);
   }
 
   setViewData(data: string, _clear: boolean): void {
-    try {
-      const parsed = data.trim() ? JSON.parse(data) : null;
-      if (parsed && parsed.version === 1 && Array.isArray(parsed.strokes)) {
-        this.doc = parsed as VecSketchDocument;
-      } else {
-        this.doc = createEmptyDocument(this.plugin.settings.defaultBackground);
-      }
-    } catch {
-      this.doc = createEmptyDocument(this.plugin.settings.defaultBackground);
-    }
-
+    this.doc = parseSketchFile(data, this.plugin.settings.defaultBackground);
     if (this.controller) {
       this.controller.setDocument(this.doc);
     }
@@ -146,7 +140,7 @@ export class InfiniteSketchView extends TextFileView {
     if (!this.file || !this.controller) return;
     const svg = exportDocumentToSVG(this.controller.getDocument());
     const folder = this.file.parent?.path ?? "";
-    const base = this.file.basename;
+    const base = this.file.basename.replace(/\.vecsketch$/i, "");
     const outPath = folder ? `${folder}/${base}.svg` : `${base}.svg`;
 
     const existing = this.app.vault.getAbstractFileByPath(outPath);

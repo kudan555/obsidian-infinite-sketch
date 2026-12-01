@@ -1,4 +1,4 @@
-import { BBox, Stroke, StrokePoint, Viewport } from "./types";
+import { BBox, generateId, Stroke, StrokePoint, Viewport } from "./types";
 
 export interface Point2D {
   x: number;
@@ -127,36 +127,128 @@ export function pointToSegmentDistSq(
   return ex * ex + ey * ey;
 }
 
-export function strokeIntersectsCircle(
+/**
+ * Slice (partially erase) a stroke by removing any portion inside the eraser circle
+ * (cx, cy, radius). Returns null if the stroke was untouched, or an array of 0..N
+ * remaining sub-strokes if it was modified/erased.
+ */
+export function sliceStrokeByCircle(
   stroke: Stroke,
   cx: number,
   cy: number,
   radius: number
-): boolean {
-  const r = radius + stroke.width * 0.5;
+): Stroke[] | null {
+  const r = Math.max(0.5, radius);
   const [minX, minY, maxX, maxY] = stroke.bbox;
   if (cx + r < minX || cx - r > maxX || cy + r < minY || cy - r > maxY) {
-    return false;
+    return null;
   }
-  const rSq = r * r;
+
   const pts = stroke.points;
+  if (pts.length === 0) return null;
+  const rSq = r * r;
+
+  // Single point stroke
   if (pts.length === 1) {
-    const dx = cx - pts[0][0];
-    const dy = cy - pts[0][1];
+    const dx = pts[0][0] - cx;
+    const dy = pts[0][1] - cy;
+    return dx * dx + dy * dy <= rSq ? [] : null;
+  }
+
+  let touched = false;
+  const segments: StrokePoint[][] = [];
+  let current: StrokePoint[] = [];
+
+  const isInside = (p: StrokePoint): boolean => {
+    const dx = p[0] - cx;
+    const dy = p[1] - cy;
     return dx * dx + dy * dy <= rSq;
+  };
+
+  const lerpPoint = (a: StrokePoint, b: StrokePoint, t: number): StrokePoint => [
+    round2(a[0] + (b[0] - a[0]) * t),
+    round2(a[1] + (b[1] - a[1]) * t),
+    round2(a[2] + (b[2] - a[2]) * t),
+  ];
+
+  // Solve |a + t*(b-a) - c|^2 = r^2 for t in [0, 1]
+  const segmentCircleIntersections = (a: StrokePoint, b: StrokePoint): number[] => {
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const fx = a[0] - cx;
+    const fy = a[1] - cy;
+    const A = dx * dx + dy * dy;
+    if (A < 1e-9) return [];
+    const B = 2 * (fx * dx + fy * dy);
+    const C = fx * fx + fy * fy - rSq;
+    const disc = B * B - 4 * A * C;
+    if (disc < 0) return [];
+    const sqrtD = Math.sqrt(disc);
+    const t1 = (-B - sqrtD) / (2 * A);
+    const t2 = (-B + sqrtD) / (2 * A);
+    const res: number[] = [];
+    if (t1 > 0 && t1 < 1) res.push(t1);
+    if (t2 > 0 && t2 < 1 && Math.abs(t2 - t1) > 1e-6) res.push(t2);
+    return res.sort((u, v) => u - v);
+  };
+
+  const firstInside = isInside(pts[0]);
+  if (!firstInside) {
+    current.push(pts[0]);
+  } else {
+    touched = true;
   }
+
   for (let i = 0; i < pts.length - 1; i++) {
-    const dSq = pointToSegmentDistSq(
-      cx,
-      cy,
-      pts[i][0],
-      pts[i][1],
-      pts[i + 1][0],
-      pts[i + 1][1]
-    );
-    if (dSq <= rSq) return true;
+    const a = pts[i];
+    const b = pts[i + 1];
+    const aIn = isInside(a);
+    const bIn = isInside(b);
+
+    if (aIn && bIn) {
+      touched = true;
+      continue;
+    }
+
+    const ts = segmentCircleIntersections(a, b);
+    if (!aIn && !bIn) {
+      if (ts.length === 2) {
+        // Segment passes straight through the eraser circle
+        touched = true;
+        current.push(lerpPoint(a, b, ts[0]));
+        if (current.length >= 2) segments.push(current);
+        current = [lerpPoint(a, b, ts[1]), b];
+      } else {
+        current.push(b);
+      }
+    } else if (!aIn && bIn) {
+      // Entering the circle
+      touched = true;
+      if (ts.length >= 1) {
+        current.push(lerpPoint(a, b, ts[0]));
+      }
+      if (current.length >= 2) segments.push(current);
+      current = [];
+    } else if (aIn && !bIn) {
+      // Exiting the circle
+      touched = true;
+      const exitT = ts.length > 0 ? ts[ts.length - 1] : 0;
+      current = [lerpPoint(a, b, exitT), b];
+    }
   }
-  return false;
+
+  if (current.length >= 2) {
+    segments.push(current);
+  }
+
+  if (!touched) return null;
+
+  return segments.map((segPts) => ({
+    ...stroke,
+    id: generateId(),
+    points: segPts,
+    bbox: computeBBox(segPts, stroke.width),
+  }));
 }
 
 /** Ray-casting point-in-polygon check. */
@@ -214,9 +306,9 @@ export function combineBBoxes(strokes: Stroke[]): BBox | null {
   return [minX, minY, maxX, maxY];
 }
 
-/** Light distance-based point simplification to keep .vecsketch files compact. */
+/** Light distance-based point simplification to keep files compact. */
 export function simplifyPoints(points: StrokePoint[], minDist: number): StrokePoint[] {
-  if (points.length <= 2) {
+  if (points.length <= 2 || minDist <= 0.05) {
     return points.map((p) => [round2(p[0]), round2(p[1]), round2(p[2])]);
   }
   const minDistSq = minDist * minDist;

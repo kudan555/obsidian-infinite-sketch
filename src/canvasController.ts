@@ -5,7 +5,7 @@ import {
   round2,
   screenToWorld,
   simplifyPoints,
-  strokeIntersectsCircle,
+  sliceStrokeByCircle,
   strokeSelectedByLasso,
 } from "./geometry";
 import {
@@ -13,6 +13,7 @@ import {
   createAddStrokesCommand,
   createModifyStrokesCommand,
   createRemoveStrokesCommand,
+  createSnapshotReplaceCommand,
   HistoryManager,
 } from "./history";
 import { renderCanvas } from "./renderer";
@@ -64,16 +65,20 @@ export class CanvasController {
 
   // Drawing / interaction state
   private activeStroke: Stroke | null = null;
+  private smoothX = 0;
+  private smoothY = 0;
+  private smoothP = 0.5;
   private activePointerId: number | null = null;
   private selectedIds = new Set<string>();
   private lassoPoints: Point2D[] = [];
   private eraserCursor: { x: number; y: number; radius: number } | null = null;
-  private erasedThisGesture: Stroke[] = [];
+  private eraserBeforeSnapshot: Stroke[] | null = null;
+  private eraserModified = false;
 
-  // Selection dragging state
+  // Zero-allocation selection dragging state
   private isDraggingSelection = false;
   private selectionDragStartWorld: Point2D | null = null;
-  private selectionBeforeDrag: Stroke[] = [];
+  private selectionDragOffset: Point2D | null = null;
 
   // Panning (mouse / single-finger touch when palm rejection ON)
   private isPanning = false;
@@ -166,6 +171,7 @@ export class CanvasController {
     this.doc = doc;
     this.history.clear();
     this.selectedIds.clear();
+    this.selectionDragOffset = null;
     this.activeStroke = null;
     this.lassoPoints = [];
     this.callbacks.onSelectionChanged(0);
@@ -219,6 +225,7 @@ export class CanvasController {
         renderCanvas(this.ctx, this.width, this.height, this.doc, {
           activeStroke: this.activeStroke,
           selectedIds: this.selectedIds,
+          selectionDragOffset: this.selectionDragOffset,
           lassoPoints: this.lassoPoints,
           eraserCursor: this.eraserCursor,
         });
@@ -256,6 +263,7 @@ export class CanvasController {
 
   private onPointerDown(e: PointerEvent): void {
     e.preventDefault();
+    e.stopPropagation();
     try {
       this.canvas.setPointerCapture(e.pointerId);
     } catch {
@@ -281,7 +289,6 @@ export class CanvasController {
       });
       this.maxConcurrentTouches = Math.max(this.maxConcurrentTouches, this.touches.size);
 
-      // 2+ fingers always switch to navigation gesture and cancel any accidental stroke
       if (this.touches.size >= 2) {
         this.cancelActiveDrawing();
         this.isPanning = false;
@@ -289,7 +296,6 @@ export class CanvasController {
         return;
       }
 
-      // Single finger when palm rejection is ON => pan canvas
       if (this.palmRejection) {
         this.isPanning = true;
         this.panLastScreen = pos;
@@ -297,7 +303,6 @@ export class CanvasController {
       }
     }
 
-    // Mouse middle/right button or Space+left => pan
     if (
       e.pointerType === "mouse" &&
       (e.button === 1 || e.button === 2 || (e.button === 0 && this.spacePressed))
@@ -307,33 +312,28 @@ export class CanvasController {
       return;
     }
 
-    // Only primary button for mouse/pen
     if (e.button !== 0 && e.pointerType !== "touch") {
       return;
     }
 
-    // Start active tool interaction
     this.activePointerId = e.pointerId;
     const world = screenToWorld(pos.x, pos.y, this.doc.viewport, this.width, this.height);
 
     if (this.activeTool.kind === "eraser") {
-      this.erasedThisGesture = [];
+      this.eraserBeforeSnapshot = this.doc.strokes.map(cloneStroke);
+      this.eraserModified = false;
       this.applyEraserAt(world);
       this.requestRender();
       return;
     }
 
     if (this.activeTool.kind === "lasso") {
-      // If tapping inside existing selection bbox, start dragging selection!
       if (this.selectedIds.size > 0 && this.isPointInSelectionBBox(world)) {
         this.isDraggingSelection = true;
         this.selectionDragStartWorld = world;
-        this.selectionBeforeDrag = this.doc.strokes
-          .filter((s) => this.selectedIds.has(s.id))
-          .map(cloneStroke);
+        this.selectionDragOffset = { x: 0, y: 0 };
         return;
       }
-      // Otherwise start a new lasso path
       this.clearSelection();
       this.lassoPoints = [world];
       this.requestRender();
@@ -342,6 +342,10 @@ export class CanvasController {
 
     // Brush drawing (pen / pencil / marker)
     const pressure = this.extractPressure(e);
+    this.smoothX = world.x;
+    this.smoothY = world.y;
+    this.smoothP = pressure;
+
     const pt: StrokePoint = [round2(world.x), round2(world.y), round2(pressure)];
     this.activeStroke = {
       id: generateId(),
@@ -349,6 +353,7 @@ export class CanvasController {
       color: this.activeTool.color,
       width: this.activeTool.width,
       opacity: this.activeTool.opacity,
+      pressureSensitivity: this.activeTool.pressureSensitivity,
       points: [pt],
       bbox: computeBBox([pt], this.activeTool.width),
     };
@@ -356,9 +361,9 @@ export class CanvasController {
   }
 
   private onPointerMove(e: PointerEvent): void {
+    e.stopPropagation();
     const pos = this.getCanvasLocalPos(e);
 
-    // Update touch state
     if (e.pointerType === "touch" && this.touches.has(e.pointerId)) {
       const t = this.touches.get(e.pointerId)!;
       t.x = pos.x;
@@ -373,7 +378,6 @@ export class CanvasController {
       }
     }
 
-    // Panning
     if (this.isPanning && this.panLastScreen) {
       const dx = pos.x - this.panLastScreen.x;
       const dy = pos.y - this.panLastScreen.y;
@@ -382,7 +386,6 @@ export class CanvasController {
       return;
     }
 
-    // Hover eraser cursor on desktop
     if (this.activePointerId === null && this.activeTool.kind === "eraser") {
       const world = screenToWorld(pos.x, pos.y, this.doc.viewport, this.width, this.height);
       this.eraserCursor = {
@@ -396,7 +399,6 @@ export class CanvasController {
 
     if (this.activePointerId !== e.pointerId) return;
 
-    // Coalesced high-frequency events for smooth pen input
     const events = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : [e];
     const batch = events.length > 0 ? events : [e];
 
@@ -413,9 +415,11 @@ export class CanvasController {
     if (this.activeTool.kind === "lasso") {
       const world = screenToWorld(pos.x, pos.y, this.doc.viewport, this.width, this.height);
       if (this.isDraggingSelection && this.selectionDragStartWorld) {
-        const dx = world.x - this.selectionDragStartWorld.x;
-        const dy = world.y - this.selectionDragStartWorld.y;
-        this.translateSelectedFromSnapshot(dx, dy);
+        // Zero-allocation drag: just update offset!
+        this.selectionDragOffset = {
+          x: world.x - this.selectionDragStartWorld.x,
+          y: world.y - this.selectionDragStartWorld.y,
+        };
         this.requestRender();
         return;
       }
@@ -428,15 +432,24 @@ export class CanvasController {
     }
 
     if (this.activeStroke) {
-      const minStep = 0.8 / this.doc.viewport.zoom;
+      const smoothing = Math.min(1, Math.max(0, this.activeTool.smoothing));
+      // smoothing = 0 => alpha = 1 (raw input); smoothing = 1 => alpha = 0.16 (strong smoothing)
+      const alpha = 1 - smoothing * 0.84;
+      const minStep = (0.35 + smoothing * 1.1) / this.doc.viewport.zoom;
+
       for (const ev of batch) {
         const p = this.getCanvasLocalPos(ev);
         const w = screenToWorld(p.x, p.y, this.doc.viewport, this.width, this.height);
+        const rawP = this.extractPressure(ev);
+
+        this.smoothX += (w.x - this.smoothX) * alpha;
+        this.smoothY += (w.y - this.smoothY) * alpha;
+        this.smoothP += (rawP - this.smoothP) * Math.max(0.35, alpha);
+
         const pts = this.activeStroke.points;
         const prev = pts[pts.length - 1];
-        if (!prev || Math.hypot(w.x - prev[0], w.y - prev[1]) >= minStep) {
-          const pressure = this.extractPressure(ev);
-          pts.push([round2(w.x), round2(w.y), round2(pressure)]);
+        if (!prev || Math.hypot(this.smoothX - prev[0], this.smoothY - prev[1]) >= minStep) {
+          pts.push([round2(this.smoothX), round2(this.smoothY), round2(this.smoothP)]);
         }
       }
       this.requestRender();
@@ -444,6 +457,7 @@ export class CanvasController {
   }
 
   private onPointerUp(e: PointerEvent): void {
+    e.stopPropagation();
     if (e.pointerType === "touch") {
       this.touches.delete(e.pointerId);
       if (this.touches.size === 0) {
@@ -479,11 +493,14 @@ export class CanvasController {
 
     if (this.activeTool.kind === "eraser") {
       this.eraserCursor = null;
-      if (this.erasedThisGesture.length > 0) {
-        this.history.push(createRemoveStrokesCommand(this.erasedThisGesture));
-        this.erasedThisGesture = [];
+      if (this.eraserModified && this.eraserBeforeSnapshot) {
+        this.history.push(
+          createSnapshotReplaceCommand(this.eraserBeforeSnapshot, this.doc.strokes)
+        );
         this.notifyChange();
       }
+      this.eraserBeforeSnapshot = null;
+      this.eraserModified = false;
       this.requestRender();
       return;
     }
@@ -492,14 +509,29 @@ export class CanvasController {
       if (this.isDraggingSelection) {
         this.isDraggingSelection = false;
         this.selectionDragStartWorld = null;
-        const after = this.doc.strokes
-          .filter((s) => this.selectedIds.has(s.id))
-          .map(cloneStroke);
-        if (after.length > 0 && this.selectionBeforeDrag.length > 0) {
-          this.history.push(createModifyStrokesCommand(this.selectionBeforeDrag, after));
+        const off = this.selectionDragOffset;
+        this.selectionDragOffset = null;
+
+        if (off && (Math.abs(off.x) > 0.01 || Math.abs(off.y) > 0.01)) {
+          const before = this.doc.strokes
+            .filter((s) => this.selectedIds.has(s.id))
+            .map(cloneStroke);
+          for (const s of this.doc.strokes) {
+            if (!this.selectedIds.has(s.id)) continue;
+            s.points = s.points.map((p) => [round2(p[0] + off.x), round2(p[1] + off.y), p[2]]);
+            s.bbox = [
+              round2(s.bbox[0] + off.x),
+              round2(s.bbox[1] + off.y),
+              round2(s.bbox[2] + off.x),
+              round2(s.bbox[3] + off.y),
+            ];
+          }
+          const after = this.doc.strokes
+            .filter((s) => this.selectedIds.has(s.id))
+            .map(cloneStroke);
+          this.history.push(createModifyStrokesCommand(before, after));
           this.notifyChange();
         }
-        this.selectionBeforeDrag = [];
         this.requestRender();
         return;
       }
@@ -518,10 +550,10 @@ export class CanvasController {
     }
 
     if (this.activeStroke) {
-      const simplified = simplifyPoints(
-        this.activeStroke.points,
-        Math.max(0.4, 0.7 / this.doc.viewport.zoom)
-      );
+      const smoothing = Math.min(1, Math.max(0, this.activeTool.smoothing));
+      // Light simplification scaled by smoothing so low smoothing preserves fine detail
+      const simplifyDist = (0.15 + smoothing * 0.75) / this.doc.viewport.zoom;
+      const simplified = simplifyPoints(this.activeStroke.points, simplifyDist);
       this.activeStroke.points = simplified;
       this.activeStroke.bbox = computeBBox(simplified, this.activeStroke.width);
       const finished = this.activeStroke;
@@ -550,7 +582,10 @@ export class CanvasController {
     this.activePointerId = null;
     this.lassoPoints = [];
     this.eraserCursor = null;
+    this.eraserBeforeSnapshot = null;
+    this.eraserModified = false;
     this.isDraggingSelection = false;
+    this.selectionDragOffset = null;
     this.requestRender();
   }
 
@@ -587,7 +622,6 @@ export class CanvasController {
       return;
     }
 
-    // World point anchored under previous pinch center
     const anchorWorld = screenToWorld(
       this.pinchPrevCenter.x,
       this.pinchPrevCenter.y,
@@ -605,7 +639,6 @@ export class CanvasController {
     this.doc.viewport.zoom = newZoom;
     this.doc.viewport.rotation += dAngle;
 
-    // Gentle snap to 0 deg if within 2.5 deg
     if (this.settings.rotationSnap) {
       const deg = ((this.doc.viewport.rotation * 180) / Math.PI) % 360;
       const norm = deg > 180 ? deg - 360 : deg < -180 ? deg + 360 : deg;
@@ -614,7 +647,6 @@ export class CanvasController {
       }
     }
 
-    // Keep anchorWorld aligned with new center
     const afterWorld = screenToWorld(
       center.x,
       center.y,
@@ -670,7 +702,6 @@ export class CanvasController {
   // ---- Keyboard Shortcuts (Windows) ----
 
   private onKeyDown(e: KeyboardEvent): void {
-    // Only handle shortcuts when this canvas's view is focused/active
     if (!this.canvas.isConnected || this.canvas.offsetParent === null) return;
     const target = e.target as HTMLElement | null;
     if (
@@ -738,25 +769,30 @@ export class CanvasController {
     }
   }
 
-  // ---- Eraser & Selection Helpers ----
+  // ---- Slice Eraser & Selection Helpers ----
 
   private applyEraserAt(world: Point2D): void {
     const radius = this.activeTool.width / this.doc.viewport.zoom;
     this.eraserCursor = { x: world.x, y: world.y, radius };
-    const remaining: Stroke[] = [];
-    let removedAny = false;
+    const nextStrokes: Stroke[] = [];
+    let changed = false;
 
     for (const s of this.doc.strokes) {
-      if (strokeIntersectsCircle(s, world.x, world.y, radius)) {
-        this.erasedThisGesture.push(s);
-        this.selectedIds.delete(s.id);
-        removedAny = true;
+      const sliced = sliceStrokeByCircle(s, world.x, world.y, radius);
+      if (sliced === null) {
+        nextStrokes.push(s);
       } else {
-        remaining.push(s);
+        changed = true;
+        this.selectedIds.delete(s.id);
+        for (const piece of sliced) {
+          nextStrokes.push(piece);
+        }
       }
     }
-    if (removedAny) {
-      this.doc.strokes = remaining;
+
+    if (changed) {
+      this.doc.strokes = nextStrokes;
+      this.eraserModified = true;
     }
   }
 
@@ -771,21 +807,6 @@ export class CanvasController {
       world.y >= bbox[1] - pad &&
       world.y <= bbox[3] + pad
     );
-  }
-
-  private translateSelectedFromSnapshot(dx: number, dy: number): void {
-    const snapMap = new Map(this.selectionBeforeDrag.map((s) => [s.id, s]));
-    for (const s of this.doc.strokes) {
-      const orig = snapMap.get(s.id);
-      if (!orig) continue;
-      s.points = orig.points.map((p) => [round2(p[0] + dx), round2(p[1] + dy), p[2]]);
-      s.bbox = [
-        round2(orig.bbox[0] + dx),
-        round2(orig.bbox[1] + dy),
-        round2(orig.bbox[2] + dx),
-        round2(orig.bbox[3] + dy),
-      ];
-    }
   }
 
   // ---- Public Editing Actions ----
@@ -811,6 +832,7 @@ export class CanvasController {
   clearSelection(): void {
     if (this.selectedIds.size === 0) return;
     this.selectedIds.clear();
+    this.selectionDragOffset = null;
     this.callbacks.onSelectionChanged(0);
     this.requestRender();
   }
