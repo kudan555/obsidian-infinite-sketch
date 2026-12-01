@@ -281,9 +281,9 @@ function drawStroke(ctx: CanvasRenderingContext2D, stroke: Stroke): void {
   }
 
   ctx.beginPath();
-  // Start cap (semicircle around pts[0])
+  // Start cap (outer semicircle around pts[0]: right -> back -> left)
   const startAngle = Math.atan2(leftY[0] - pts[0][1], leftX[0] - pts[0][0]);
-  ctx.arc(pts[0][0], pts[0][1], radii[0], startAngle + Math.PI, startAngle, false);
+  ctx.arc(pts[0][0], pts[0][1], radii[0], startAngle + Math.PI, startAngle, true);
 
   // Left outline forward
   for (let i = 1; i < n - 1; i++) {
@@ -293,9 +293,9 @@ function drawStroke(ctx: CanvasRenderingContext2D, stroke: Stroke): void {
   }
   ctx.lineTo(leftX[n - 1], leftY[n - 1]);
 
-  // End cap (semicircle around pts[n-1])
+  // End cap (outer semicircle around pts[n-1]: left -> front -> right)
   const endAngle = Math.atan2(leftY[n - 1] - pts[n - 1][1], leftX[n - 1] - pts[n - 1][0]);
-  ctx.arc(pts[n - 1][0], pts[n - 1][1], radii[n - 1], endAngle, endAngle + Math.PI, false);
+  ctx.arc(pts[n - 1][0], pts[n - 1][1], radii[n - 1], endAngle, endAngle + Math.PI, true);
 
   // Right outline backward
   for (let i = n - 2; i > 0; i--) {
