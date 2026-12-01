@@ -104,6 +104,24 @@ export class InfiniteSketchView extends TextFileView {
         onEditText: (id, text) => {
           this.controller?.updateTextContent(id, text);
         },
+        onSetEditingTextId: (id) => {
+          this.controller?.setEditingTextId(id);
+        },
+        getTextScreenGeometry: (wx, wy, worldFontSize, worldWidth) => {
+          const ctrl = this.controller;
+          if (!ctrl) {
+            return { sx: 80, sy: 100, pxFontSize: 18, pxWidth: 220, isDark: false };
+          }
+          const sp = ctrl.worldToScreenPos(wx, wy);
+          const z = ctrl.getZoom();
+          return {
+            sx: sp.x,
+            sy: sp.y,
+            pxFontSize: worldFontSize * z,
+            pxWidth: worldWidth ? worldWidth * z : 220,
+            isDark: ctrl.isDarkBackground(),
+          };
+        },
         onPickImageFile: (file) => {
           void this.insertImageBlob(file, file.name);
         },

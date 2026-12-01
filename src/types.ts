@@ -1,6 +1,6 @@
 export type BrushType = "pen" | "pencil" | "marker" | "fill";
 export type ShapeType = "rect" | "ellipse" | "line";
-export type ToolKind = BrushType | "eraser" | "lasso" | "text" | ShapeType;
+export type ToolKind = BrushType | "eraser" | "lasso" | "nudge" | "text" | ShapeType;
 export type BackgroundStyle = "paper" | "grid" | "dot" | "dark" | "dark-grid";
 
 /** [x, y, pressure] tuple for compact JSON serialization */
@@ -19,6 +19,8 @@ export interface Stroke {
   pressureSensitivity?: number;
   /** Rendering layer: 0 = background fill layer, 1 = normal ink layer */
   layer?: number;
+  /** Render crisp sharp corners (used by rectangle/line shapes) */
+  sharpCorners?: boolean;
   points: StrokePoint[];
   bbox: BBox;
 }
@@ -135,7 +137,7 @@ export const DEFAULT_TOOL_SLOTS: ToolSlot[] = [
     kind: "pen",
     label: "固定ペン",
     icon: "pen-line",
-    color: "#1e1f22",
+    color: "#1c1b1a",
     width: 2.6,
     opacity: 1.0,
     smoothing: 0.18,
@@ -146,7 +148,7 @@ export const DEFAULT_TOOL_SLOTS: ToolSlot[] = [
     kind: "pen",
     label: "Gペン",
     icon: "pen-tool",
-    color: "#1e1f22",
+    color: "#1c1b1a",
     width: 3.6,
     opacity: 1.0,
     smoothing: 0.22,
@@ -157,9 +159,9 @@ export const DEFAULT_TOOL_SLOTS: ToolSlot[] = [
     kind: "fill",
     label: "範囲塗り",
     icon: "paint-bucket",
-    color: "#38d9e8",
+    color: "#4db8b3",
     width: 2.0,
-    opacity: 0.85,
+    opacity: 0.78,
     smoothing: 0.25,
     pressureSensitivity: 0.0,
   },
@@ -168,7 +170,7 @@ export const DEFAULT_TOOL_SLOTS: ToolSlot[] = [
     kind: "eraser",
     label: "消しゴム",
     icon: "eraser",
-    color: "#ef4444",
+    color: "#d64545",
     width: 18.0,
     opacity: 1.0,
     smoothing: 0,
@@ -177,9 +179,9 @@ export const DEFAULT_TOOL_SLOTS: ToolSlot[] = [
   {
     id: "slot-sub-pen",
     kind: "pen",
-    label: "赤ペン",
+    label: "R29 赤",
     icon: "pen-line",
-    color: "#dc2626",
+    color: "#d64545",
     width: 2.4,
     opacity: 1.0,
     smoothing: 0.18,
@@ -190,9 +192,9 @@ export const DEFAULT_TOOL_SLOTS: ToolSlot[] = [
 export const DEFAULT_PRESETS: PenPreset[] = [
   {
     id: "preset-fine-fixed",
-    name: "極細ミリペン",
+    name: "100 極細ペン",
     kind: "pen",
-    color: "#1e1f22",
+    color: "#1c1b1a",
     width: 1.6,
     opacity: 1.0,
     smoothing: 0.15,
@@ -200,9 +202,9 @@ export const DEFAULT_PRESETS: PenPreset[] = [
   },
   {
     id: "preset-gpen-ink",
-    name: "Gペン強弱",
+    name: "100 Gペン",
     kind: "pen",
-    color: "#1e1f22",
+    color: "#1c1b1a",
     width: 4.0,
     opacity: 1.0,
     smoothing: 0.22,
@@ -210,9 +212,9 @@ export const DEFAULT_PRESETS: PenPreset[] = [
   },
   {
     id: "preset-highlighter",
-    name: "蛍光マーカー",
+    name: "Y17 マーカー",
     kind: "marker",
-    color: "#eab308",
+    color: "#e8bd41",
     width: 16.0,
     opacity: 0.35,
     smoothing: 0.28,
@@ -220,9 +222,9 @@ export const DEFAULT_PRESETS: PenPreset[] = [
   },
   {
     id: "preset-red-memo",
-    name: "赤ペン注釈",
+    name: "R29 赤注釈",
     kind: "pen",
-    color: "#dc2626",
+    color: "#d64545",
     width: 2.4,
     opacity: 1.0,
     smoothing: 0.18,
@@ -230,9 +232,9 @@ export const DEFAULT_PRESETS: PenPreset[] = [
   },
   {
     id: "preset-blue-rough",
-    name: "水色下描き",
+    name: "B26 下描き",
     kind: "pen",
-    color: "#3b82f6",
+    color: "#3d7ec2",
     width: 2.4,
     opacity: 0.45,
     smoothing: 0.2,
@@ -240,21 +242,21 @@ export const DEFAULT_PRESETS: PenPreset[] = [
   },
   {
     id: "preset-shadow-fill",
-    name: "影塗りグレー",
+    name: "W7 影塗り",
     kind: "fill",
-    color: "#5a5753",
+    color: "#524f4b",
     width: 2.0,
     opacity: 0.28,
     smoothing: 0.25,
     pressureSensitivity: 0.0,
   },
   {
-    id: "preset-cyan-fill",
-    name: "水色ベタ塗り",
+    id: "preset-aqua-fill",
+    name: "BG15 アクア塗り",
     kind: "fill",
-    color: "#38d9e8",
+    color: "#4db8b3",
     width: 2.0,
-    opacity: 0.85,
+    opacity: 0.78,
     smoothing: 0.25,
     pressureSensitivity: 0.0,
   },

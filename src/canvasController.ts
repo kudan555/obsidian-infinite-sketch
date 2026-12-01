@@ -15,6 +15,7 @@ import {
   sliceStrokeByCircle,
   strokeSelectedByLasso,
   transformStrokePoints,
+  worldToScreen,
 } from "./geometry";
 import {
   cloneImage,
@@ -101,14 +102,18 @@ export class CanvasController {
 
   // PowerPoint-style Text Box & Shape drag state
   private textBoxDraft: { x0: number; y0: number; x1: number; y1: number } | null = null;
+  private editingTextId: string | null = null;
   private shapeDragStart: Point2D | null = null;
   private imageCache = new Map<string, HTMLImageElement>();
 
-  // Continuous sweep eraser state
-  private eraserCursor: { x: number; y: number; radius: number } | null = null;
+  // Continuous sweep eraser / nudge state
+  private eraserCursor: { x: number; y: number; radius: number; color?: string } | null = null;
   private eraserLastWorld: Point2D | null = null;
   private eraserBeforeState: DocState | null = null;
   private eraserModified = false;
+  private nudgeLastWorld: Point2D | null = null;
+  private nudgeBeforeState: DocState | null = null;
+  private nudgeModified = false;
 
   // Selection transform / endpoint pull state
   private selectionMode: SelectionDragMode = "none";
@@ -310,6 +315,7 @@ export class CanvasController {
           lassoPoints: this.lassoPoints,
           eraserCursor: this.eraserCursor,
           textBoxDraft: this.textBoxDraft,
+          editingTextId: this.editingTextId,
           getImageElement: (p) => this.getImageElement(p),
         });
       }
@@ -343,6 +349,23 @@ export class CanvasController {
   }
 
   // ---- Text Box & Image Creation ----
+
+  worldToScreenPos(wx: number, wy: number): Point2D {
+    return worldToScreen(wx, wy, this.doc.viewport, this.width, this.height);
+  }
+
+  getZoom(): number {
+    return this.doc.viewport.zoom;
+  }
+
+  isDarkBackground(): boolean {
+    return this.doc.background.startsWith("dark");
+  }
+
+  setEditingTextId(id: string | null): void {
+    this.editingTextId = id;
+    this.requestRender();
+  }
 
   addTextAt(rawText: string, x: number, y: number, width?: number, color?: string): TextItem | null {
     const trimmed = rawText.trim();
@@ -469,6 +492,7 @@ export class CanvasController {
       if (
         this.palmRejection &&
         this.activeTool.kind !== "lasso" &&
+        this.activeTool.kind !== "nudge" &&
         this.activeTool.kind !== "text" &&
         this.activeTool.kind !== "rect" &&
         this.activeTool.kind !== "ellipse" &&
@@ -495,6 +519,20 @@ export class CanvasController {
 
     this.activePointerId = e.pointerId;
     const world = screenToWorld(pos.x, pos.y, this.doc.viewport, this.width, this.height);
+
+    if (this.activeTool.kind === "nudge") {
+      this.nudgeBeforeState = this.snapshotState();
+      this.nudgeLastWorld = world;
+      this.nudgeModified = false;
+      this.eraserCursor = {
+        x: world.x,
+        y: world.y,
+        radius: 30 / this.doc.viewport.zoom,
+        color: "nudge",
+      };
+      this.requestRender();
+      return;
+    }
 
     if (this.activeTool.kind === "eraser") {
       this.eraserBeforeState = this.snapshotState();
@@ -541,6 +579,7 @@ export class CanvasController {
         opacity: this.activeTool.opacity,
         pressureSensitivity: 0,
         layer: 1,
+        sharpCorners: this.activeTool.kind === "rect" || this.activeTool.kind === "line",
         points: pts,
         bbox: computeBBox(pts, this.activeTool.width),
       };
@@ -596,12 +635,17 @@ export class CanvasController {
       return;
     }
 
-    if (this.activePointerId === null && this.activeTool.kind === "eraser") {
+    if (
+      this.activePointerId === null &&
+      (this.activeTool.kind === "eraser" || this.activeTool.kind === "nudge")
+    ) {
       const world = screenToWorld(pos.x, pos.y, this.doc.viewport, this.width, this.height);
+      const isNudge = this.activeTool.kind === "nudge";
       this.eraserCursor = {
         x: world.x,
         y: world.y,
-        radius: this.activeTool.width / this.doc.viewport.zoom,
+        radius: (isNudge ? 30 : this.activeTool.width) / this.doc.viewport.zoom,
+        color: isNudge ? "nudge" : undefined,
       };
       this.requestRender();
       return;
@@ -611,6 +655,22 @@ export class CanvasController {
 
     const events = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : [e];
     const batch = events.length > 0 ? events : [e];
+
+    if (this.activeTool.kind === "nudge") {
+      const world = screenToWorld(pos.x, pos.y, this.doc.viewport, this.width, this.height);
+      const r = 30 / this.doc.viewport.zoom;
+      if (this.nudgeLastWorld) {
+        const dx = world.x - this.nudgeLastWorld.x;
+        const dy = world.y - this.nudgeLastWorld.y;
+        if (Math.abs(dx) > 1e-4 || Math.abs(dy) > 1e-4) {
+          this.applyNudgeAt(this.nudgeLastWorld.x, this.nudgeLastWorld.y, dx, dy, r);
+        }
+      }
+      this.nudgeLastWorld = world;
+      this.eraserCursor = { x: world.x, y: world.y, radius: r, color: "nudge" };
+      this.requestRender();
+      return;
+    }
 
     if (this.activeTool.kind === "eraser") {
       for (const ev of batch) {
@@ -744,6 +804,21 @@ export class CanvasController {
 
     if (this.activePointerId !== e.pointerId) return;
     this.activePointerId = null;
+
+    if (this.activeTool.kind === "nudge") {
+      this.eraserCursor = null;
+      this.nudgeLastWorld = null;
+      if (this.nudgeModified && this.nudgeBeforeState) {
+        this.history.push(
+          createStateSnapshotCommand(this.nudgeBeforeState, this.snapshotState())
+        );
+        this.notifyChange();
+      }
+      this.nudgeBeforeState = null;
+      this.nudgeModified = false;
+      this.requestRender();
+      return;
+    }
 
     if (this.activeTool.kind === "eraser") {
       this.eraserCursor = null;
@@ -1336,6 +1411,39 @@ export class CanvasController {
     if (e.code === "Space") {
       this.spacePressed = false;
       this.canvas.style.cursor = "";
+    }
+  }
+
+  // ---- Concepts-style Nudge Tool ----
+
+  private applyNudgeAt(cx: number, cy: number, dx: number, dy: number, radius: number): void {
+    const rSq = radius * radius;
+    for (const s of this.doc.strokes) {
+      if (
+        cx + radius < s.bbox[0] ||
+        cx - radius > s.bbox[2] ||
+        cy + radius < s.bbox[1] ||
+        cy - radius > s.bbox[3]
+      ) {
+        continue;
+      }
+      let touched = false;
+      for (let i = 0; i < s.points.length; i++) {
+        const pt = s.points[i];
+        const distSq = (pt[0] - cx) * (pt[0] - cx) + (pt[1] - cy) * (pt[1] - cy);
+        if (distSq < rSq) {
+          const dist = Math.sqrt(distSq);
+          // Smooth cosine falloff from 1 at cursor center to 0 at cursor edge
+          const w = 0.5 * (1 + Math.cos((Math.PI * dist) / radius));
+          pt[0] = round2(pt[0] + dx * w);
+          pt[1] = round2(pt[1] + dy * w);
+          touched = true;
+        }
+      }
+      if (touched) {
+        s.bbox = computeBBox(s.points, s.tool === "fill" ? 2 : s.width);
+        this.nudgeModified = true;
+      }
     }
   }
 

@@ -30,8 +30,9 @@ export interface RenderOverlayState {
   selectedIds: Set<string>;
   selectionTransform: SelectionTransform | null;
   lassoPoints: Point2D[];
-  eraserCursor: { x: number; y: number; radius: number } | null;
+  eraserCursor: { x: number; y: number; radius: number; color?: string } | null;
   textBoxDraft: { x0: number; y0: number; x1: number; y1: number } | null;
+  editingTextId: string | null;
   getImageElement: (path: string) => HTMLImageElement | null;
 }
 
@@ -119,6 +120,7 @@ export function renderCanvas(
   }
   for (let i = 0; i < texts.length; i++) {
     const t = texts[i];
+    if (overlay.editingTextId && t.id === overlay.editingTextId) continue;
     if (hasSelection && overlay.selectedIds.has(t.id)) continue;
     if (!bboxesOverlap(t.bbox, visibleBBox)) continue;
     pushEntry(t.layer ?? 1, { kind: "text", item: t });
@@ -184,6 +186,7 @@ export function renderCanvas(
     }
     for (let i = 0; i < texts.length; i++) {
       const t = texts[i];
+      if (overlay.editingTextId && t.id === overlay.editingTextId) continue;
       if (!overlay.selectedIds.has(t.id)) continue;
       selectedTexts.push(t);
       selEntries.push({ layer: t.layer ?? 1, entry: { kind: "text", item: t } });
@@ -311,14 +314,15 @@ export function renderCanvas(
     ctx.restore();
   }
 
-  // 9. Eraser cursor preview
+  // 9. Eraser / Nudge cursor preview
   if (overlay.eraserCursor) {
     const ec = overlay.eraserCursor;
+    const isBlue = ec.color === "nudge";
     ctx.save();
     ctx.beginPath();
     ctx.arc(ec.x, ec.y, ec.radius, 0, Math.PI * 2);
-    ctx.strokeStyle = "rgba(239, 68, 68, 0.85)";
-    ctx.fillStyle = "rgba(239, 68, 68, 0.12)";
+    ctx.strokeStyle = isBlue ? "rgba(59, 130, 246, 0.85)" : "rgba(239, 68, 68, 0.85)";
+    ctx.fillStyle = isBlue ? "rgba(59, 130, 246, 0.12)" : "rgba(239, 68, 68, 0.12)";
     ctx.lineWidth = 1.5 / vp.zoom;
     ctx.fill();
     ctx.stroke();
@@ -442,19 +446,36 @@ function drawStroke(ctx: CanvasRenderingContext2D, stroke: Stroke): void {
     return;
   }
 
-  // Constant width (marker or pressureSensitivity === 0): single fast stroke path
-  if (stroke.tool === "marker" || sens <= 0.02) {
-    ctx.lineCap = stroke.tool === "marker" ? "square" : "round";
-    ctx.lineJoin = "round";
+  // Constant width (marker, sharp shape, or pressureSensitivity === 0)
+  if (stroke.tool === "marker" || stroke.sharpCorners || sens <= 0.02) {
+    ctx.lineCap = stroke.sharpCorners
+      ? "square"
+      : stroke.tool === "marker"
+        ? "square"
+        : "round";
+    ctx.lineJoin = stroke.sharpCorners ? "miter" : "round";
     ctx.lineWidth = stroke.width;
     ctx.beginPath();
     ctx.moveTo(pts[0][0], pts[0][1]);
-    for (let i = 1; i < n - 1; i++) {
-      const mx = (pts[i][0] + pts[i + 1][0]) * 0.5;
-      const my = (pts[i][1] + pts[i + 1][1]) * 0.5;
-      ctx.quadraticCurveTo(pts[i][0], pts[i][1], mx, my);
+    if (stroke.sharpCorners) {
+      for (let i = 1; i < n; i++) {
+        ctx.lineTo(pts[i][0], pts[i][1]);
+      }
+      // Close cleanly if first & last points match (e.g. rectangle)
+      if (
+        n >= 4 &&
+        Math.hypot(pts[0][0] - pts[n - 1][0], pts[0][1] - pts[n - 1][1]) < 0.5
+      ) {
+        ctx.closePath();
+      }
+    } else {
+      for (let i = 1; i < n - 1; i++) {
+        const mx = (pts[i][0] + pts[i + 1][0]) * 0.5;
+        const my = (pts[i][1] + pts[i + 1][1]) * 0.5;
+        ctx.quadraticCurveTo(pts[i][0], pts[i][1], mx, my);
+      }
+      ctx.lineTo(pts[n - 1][0], pts[n - 1][1]);
     }
-    ctx.lineTo(pts[n - 1][0], pts[n - 1][1]);
     ctx.stroke();
     ctx.restore();
     return;

@@ -24,6 +24,13 @@ export interface SketchUICallbacks {
   onExportSVG: () => void;
   onAddTextAt: (text: string, x: number, y: number, width?: number) => void;
   onEditText: (id: string, text: string) => void;
+  onSetEditingTextId: (id: string | null) => void;
+  getTextScreenGeometry: (
+    wx: number,
+    wy: number,
+    worldFontSize: number,
+    worldWidth?: number
+  ) => { sx: number; sy: number; pxFontSize: number; pxWidth: number; isDark: boolean };
   onPickImageFile: (file: File) => void;
   onOpenLink: (link: { type: "wikilink" | "url"; target: string }) => void;
   onSelectionColor: (color: string) => void;
@@ -48,7 +55,7 @@ const TOOL_ICONS: Record<string, string> = {
   line: "minus",
 };
 
-type TopBarMode = "wheel" | "lasso" | "text" | ShapeType;
+type TopBarMode = "wheel" | "lasso" | "nudge" | "text" | ShapeType;
 
 const LASSO_VIRTUAL_SLOT: ToolSlot = {
   id: "top-lasso",
@@ -99,6 +106,7 @@ export class SketchOverlayUI {
   private undoBtn!: HTMLButtonElement;
   private redoBtn!: HTMLButtonElement;
   private selectBtn!: HTMLButtonElement;
+  private nudgeBtn!: HTMLButtonElement;
   private textBtn!: HTMLButtonElement;
   private shapeBtn!: HTMLButtonElement;
   private shapeMenuEl!: HTMLElement;
@@ -155,6 +163,9 @@ export class SketchOverlayUI {
   getActiveSlot(): ToolSlot {
     if (this.topMode === "lasso") return LASSO_VIRTUAL_SLOT;
     const base = this.slots[this.activeIndex];
+    if (this.topMode === "nudge") {
+      return { ...base, id: "top-nudge", kind: "nudge", label: "ナッジ" };
+    }
     if (this.topMode === "text") {
       return { ...base, id: "top-text", kind: "text", label: "テキスト" };
     }
@@ -172,6 +183,7 @@ export class SketchOverlayUI {
   private setTopMode(mode: TopBarMode): void {
     this.topMode = mode;
     this.selectBtn.toggleClass("is-active", mode === "lasso");
+    this.nudgeBtn.toggleClass("is-active", mode === "nudge");
     this.textBtn.toggleClass("is-active", mode === "text");
     this.shapeBtn.toggleClass(
       "is-active",
@@ -211,7 +223,8 @@ export class SketchOverlayUI {
 
   openTextModalAt(x: number, y: number, width?: number): void {
     this.pendingTextPos = { x, y, width };
-    this.openTextModal(null, "");
+    const geom = this.callbacks.getTextScreenGeometry(x, y, 20, width);
+    this.openInlineTextEditor(null, "", geom, undefined);
   }
 
   updateHistoryState(canUndo: boolean, canRedo: boolean): void {
@@ -299,6 +312,21 @@ export class SketchOverlayUI {
     setIcon(selIc, "lasso");
     this.selectBtn.createSpan({ text: "選択" });
     this.selectBtn.addEventListener("click", () => this.toggleSelectMode());
+
+    // Concepts-style Nudge button
+    this.nudgeBtn = leftGroup.createEl("button", {
+      cls: "isketch-icon-btn",
+      attr: { "aria-label": "ナッジ（線や塗りをぐにゅっと押して修正）" },
+    });
+    setIcon(this.nudgeBtn, "pointer");
+    this.nudgeBtn.addEventListener("click", () => {
+      if (this.topMode === "nudge") {
+        this.setTopMode("wheel");
+      } else {
+        this.setTopMode("nudge");
+        this.showToast("ナッジ：線や塗りをドラッグで押して変形");
+      }
+    });
 
     // PowerPoint-style Text Box drag mode
     this.textBtn = leftGroup.createEl("button", {
@@ -848,11 +876,18 @@ export class SketchOverlayUI {
     this.editTextBtn = addActionBtn(
       "pencil",
       "編集",
-      "テキストを編集",
+      "テキストを直接編集",
       "is-hidden",
       () => {
         if (!this.currentSelectedText) return;
-        this.openTextModal(this.currentSelectedText.id, this.currentSelectedText.text);
+        const t = this.currentSelectedText;
+        const geom = this.callbacks.getTextScreenGeometry(
+          t.x,
+          t.y,
+          t.fontSize,
+          t.width ?? t.bbox[2] - t.bbox[0]
+        );
+        this.openInlineTextEditor(t.id, t.text, geom, t.color);
       }
     );
 
@@ -909,65 +944,87 @@ export class SketchOverlayUI {
     this.selectionPaletteEl.toggleClass("is-hidden", !this.selectionPaletteOpen);
   }
 
-  // ---- Inline Text & [[Link]] Modal ----
+  // ---- Direct On-Canvas Inline Text Editor (no popup modal!) ----
 
   private buildTextModal(): void {
-    this.textModalEl = this.container.createDiv({ cls: "isketch-text-modal is-hidden" });
+    this.textModalEl = this.container.createDiv({
+      cls: "isketch-inline-editor-wrap is-hidden",
+    });
     blockSidebarSwipe(this.textModalEl);
 
-    const card = this.textModalEl.createDiv({ cls: "isketch-text-modal-card" });
-    card.createDiv({
-      cls: "isketch-text-modal-title",
-      text: "テキスト / [[ノートリンク]]",
-    });
-    this.textAreaEl = card.createEl("textarea", {
-      cls: "isketch-text-modal-input",
+    this.textAreaEl = this.textModalEl.createEl("textarea", {
+      cls: "isketch-inline-editor",
       attr: {
-        rows: "3",
-        placeholder: "文字を入力（例: [[アイデアメモ]] や https://... でリンクになります）",
+        rows: "2",
+        placeholder: "直接入力（[[ノート名]]でリンク）",
       },
+    });
+    this.textAreaEl.addEventListener("input", () => {
+      this.textAreaEl.style.height = "auto";
+      this.textAreaEl.style.height = `${Math.max(32, this.textAreaEl.scrollHeight)}px`;
     });
     this.textAreaEl.addEventListener("keydown", (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
         e.preventDefault();
-        this.submitTextModal();
+        this.submitInlineText();
       } else if (e.key === "Escape") {
-        this.closeTextModal();
+        e.preventDefault();
+        this.cancelInlineText();
       }
     });
-
-    const actions = card.createDiv({ cls: "isketch-text-modal-actions" });
-    const cancelBtn = actions.createEl("button", {
-      cls: "isketch-action-btn",
-      text: "キャンセル",
+    this.textAreaEl.addEventListener("blur", () => {
+      if (!this.textModalEl.hasClass("is-hidden")) {
+        this.submitInlineText();
+      }
     });
-    cancelBtn.addEventListener("click", () => this.closeTextModal());
-
-    const okBtn = actions.createEl("button", {
-      cls: "isketch-preset-save-btn isketch-text-ok-btn",
-      text: "配置 / 保存",
-    });
-    okBtn.addEventListener("click", () => this.submitTextModal());
   }
 
-  private openTextModal(editId: string | null, initialText: string): void {
+  private openInlineTextEditor(
+    editId: string | null,
+    initialText: string,
+    geom: { sx: number; sy: number; pxFontSize: number; pxWidth: number; isDark: boolean },
+    textColor?: string
+  ): void {
     this.editingTextId = editId;
+    this.callbacks.onSetEditingTextId(editId);
+
+    const left = Math.max(12, Math.min(this.container.clientWidth - 140, geom.sx));
+    const top = Math.max(56, Math.min(this.container.clientHeight - 80, geom.sy));
+    const width = Math.max(140, Math.min(this.container.clientWidth - left - 12, geom.pxWidth));
+
+    this.textModalEl.style.left = `${left}px`;
+    this.textModalEl.style.top = `${top}px`;
+    this.textModalEl.style.width = `${width}px`;
+    this.textAreaEl.style.fontSize = `${Math.max(13, Math.min(64, geom.pxFontSize))}px`;
+    this.textAreaEl.style.color = textColor ?? (geom.isDark ? "#f3f4f6" : "#1c1b1a");
     this.textAreaEl.value = initialText;
     this.textModalEl.removeClass("is-hidden");
-    window.setTimeout(() => this.textAreaEl.focus(), 30);
+
+    this.textAreaEl.style.height = "auto";
+    this.textAreaEl.style.height = `${Math.max(36, this.textAreaEl.scrollHeight)}px`;
+
+    window.setTimeout(() => {
+      this.textAreaEl.focus();
+      this.textAreaEl.setSelectionRange(initialText.length, initialText.length);
+    }, 20);
   }
 
-  private closeTextModal(): void {
+  private cancelInlineText(): void {
     this.textModalEl.addClass("is-hidden");
     this.editingTextId = null;
+    this.pendingTextPos = null;
+    this.callbacks.onSetEditingTextId(null);
   }
 
-  private submitTextModal(): void {
+  private submitInlineText(): void {
     const val = this.textAreaEl.value;
     const editId = this.editingTextId;
     const pos = this.pendingTextPos;
+    this.textModalEl.addClass("is-hidden");
+    this.editingTextId = null;
     this.pendingTextPos = null;
-    this.closeTextModal();
+    this.callbacks.onSetEditingTextId(null);
+
     if (editId) {
       this.callbacks.onEditText(editId, val);
     } else if (val.trim() && pos) {
