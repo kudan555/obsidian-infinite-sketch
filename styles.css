@@ -50,15 +50,16 @@
   border: 1px solid rgba(255, 255, 255, 0.12);
 }
 
-.isketch-icon-btn,
-.isketch-pill-btn {
+.isketch-root button.isketch-icon-btn,
+.isketch-root button.isketch-pill-btn,
+.isketch-root button.isketch-action-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
-  background: transparent;
-  color: #f3f4f6;
-  border: none;
+  background: transparent !important;
+  color: #f3f4f6 !important;
+  border: none !important;
   border-radius: 999px;
   cursor: pointer;
   padding: 6px;
@@ -66,32 +67,48 @@
   min-height: 32px;
   font-size: 12px;
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: background 0.15s ease, transform 0.1s ease;
-  box-shadow: none;
+  box-shadow: none !important;
 }
 
-.isketch-pill-btn {
+.isketch-root button.isketch-icon-btn svg,
+.isketch-root button.isketch-pill-btn svg,
+.isketch-root button.isketch-action-btn svg,
+.isketch-root button.isketch-wheel-slot svg {
+  width: 17px;
+  height: 17px;
+  stroke: currentColor !important;
+  color: inherit !important;
+  display: block;
+}
+
+.isketch-root button.isketch-pill-btn,
+.isketch-root button.isketch-action-btn {
   padding: 5px 10px;
 }
 
-.isketch-icon-btn:hover:not(:disabled),
-.isketch-pill-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.16);
+.isketch-root button.isketch-icon-btn:hover:not(:disabled),
+.isketch-root button.isketch-pill-btn:hover:not(:disabled),
+.isketch-root button.isketch-action-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16) !important;
 }
 
-.isketch-icon-btn:active:not(:disabled),
-.isketch-pill-btn:active:not(:disabled) {
+.isketch-root button.isketch-icon-btn:active:not(:disabled),
+.isketch-root button.isketch-pill-btn:active:not(:disabled),
+.isketch-root button.isketch-action-btn:active:not(:disabled) {
   transform: scale(0.94);
 }
 
-.isketch-icon-btn:disabled {
+.isketch-root button.isketch-icon-btn:disabled {
   opacity: 0.35;
   cursor: default;
 }
 
-.isketch-pill-btn.is-active {
-  background: rgba(59, 130, 246, 0.35);
-  color: #dbeafe;
+.isketch-root button.isketch-pill-btn.is-active {
+  background: rgba(59, 130, 246, 0.42) !important;
+  color: #dbeafe !important;
 }
 
 .isketch-btn-icon {
@@ -99,9 +116,13 @@
   align-items: center;
 }
 
-.isketch-btn-danger:hover:not(:disabled) {
-  background: rgba(239, 68, 68, 0.35);
-  color: #fecaca;
+.isketch-root button.isketch-btn-danger {
+  color: #fca5a5 !important;
+}
+
+.isketch-root button.isketch-btn-danger:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.35) !important;
+  color: #fee2e2 !important;
 }
 
 /* ---- Concepts-inspired Tool Wheel ---- */

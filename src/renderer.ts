@@ -1,10 +1,19 @@
 import { bboxesOverlap, combineBBoxes, getVisibleWorldBBox, Point2D } from "./geometry";
 import { BackgroundStyle, Stroke, VecSketchDocument } from "./types";
 
+export interface SelectionTransform {
+  dx: number;
+  dy: number;
+  pivotX: number;
+  pivotY: number;
+  scale: number;
+  rotation: number;
+}
+
 export interface RenderOverlayState {
   activeStroke: Stroke | null;
   selectedIds: Set<string>;
-  selectionDragOffset: Point2D | null;
+  selectionTransform: SelectionTransform | null;
   lassoPoints: Point2D[];
   eraserCursor: { x: number; y: number; radius: number } | null;
 }
@@ -58,7 +67,7 @@ export function renderCanvas(
   // 5. Render unselected visible strokes first
   const strokes = doc.strokes;
   const hasSelection = overlay.selectedIds.size > 0;
-  const dragOff = overlay.selectionDragOffset;
+  const xf = overlay.selectionTransform;
 
   for (let i = 0; i < strokes.length; i++) {
     const s = strokes[i];
@@ -67,11 +76,17 @@ export function renderCanvas(
     drawStroke(ctx, s);
   }
 
-  // 6. Render selected strokes in a single translated group (zero allocation during drag!)
+  // 6. Render selected strokes in a single transformed group (zero allocation during drag/scale/rotate!)
   if (hasSelection) {
     ctx.save();
-    if (dragOff && (dragOff.x !== 0 || dragOff.y !== 0)) {
-      ctx.translate(dragOff.x, dragOff.y);
+    if (xf) {
+      ctx.translate(xf.dx, xf.dy);
+      if (xf.scale !== 1 || xf.rotation !== 0) {
+        ctx.translate(xf.pivotX, xf.pivotY);
+        if (xf.rotation !== 0) ctx.rotate(xf.rotation);
+        if (xf.scale !== 1) ctx.scale(xf.scale, xf.scale);
+        ctx.translate(-xf.pivotX, -xf.pivotY);
+      }
     }
     const selectedStrokes: Stroke[] = [];
     for (let i = 0; i < strokes.length; i++) {
@@ -81,21 +96,74 @@ export function renderCanvas(
       drawStroke(ctx, s);
     }
 
-    // Lightweight selection bounding box (no expensive shadowBlur!)
+    // Selection bounding box + corner resize handles + top rotate handle
     const selBox = combineBBoxes(selectedStrokes);
     if (selBox) {
-      const pad = 8 / vp.zoom;
+      const invScale = 1 / (vp.zoom * (xf ? Math.max(0.05, xf.scale) : 1));
+      const pad = 10 * invScale;
       const rx = selBox[0] - pad;
       const ry = selBox[1] - pad;
       const rw = selBox[2] - selBox[0] + pad * 2;
       const rh = selBox[3] - selBox[1] + pad * 2;
 
-      ctx.fillStyle = "rgba(59, 130, 246, 0.06)";
+      ctx.fillStyle = "rgba(59, 130, 246, 0.05)";
       ctx.fillRect(rx, ry, rw, rh);
       ctx.strokeStyle = "#3b82f6";
-      ctx.lineWidth = 1.5 / vp.zoom;
-      ctx.setLineDash([6 / vp.zoom, 4 / vp.zoom]);
+      ctx.lineWidth = 1.5 * invScale;
+      ctx.setLineDash([6 * invScale, 4 * invScale]);
       ctx.strokeRect(rx, ry, rw, rh);
+      ctx.setLineDash([]);
+
+      // 4 Corner resize handles
+      const hr = 6.5 * invScale;
+      const corners: [number, number][] = [
+        [rx, ry],
+        [rx + rw, ry],
+        [rx + rw, ry + rh],
+        [rx, ry + rh],
+      ];
+      ctx.fillStyle = "#ffffff";
+      ctx.strokeStyle = "#2563eb";
+      ctx.lineWidth = 2 * invScale;
+      for (const [cx, cy] of corners) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, hr, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+
+      // Top center rotation handle
+      const rotX = rx + rw / 2;
+      const rotStemY = ry - 24 * invScale;
+      ctx.beginPath();
+      ctx.moveTo(rotX, ry);
+      ctx.lineTo(rotX, rotStemY);
+      ctx.stroke();
+
+      ctx.fillStyle = "#3b82f6";
+      ctx.beginPath();
+      ctx.arc(rotX, rotStemY, 6 * invScale, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1.5 * invScale;
+      ctx.stroke();
+
+      // Single-stroke endpoint pull handles (Nudge-style!)
+      if (selectedStrokes.length === 1 && selectedStrokes[0].points.length >= 2) {
+        const pts = selectedStrokes[0].points;
+        const startPt = pts[0];
+        const endPt = pts[pts.length - 1];
+        const er = 7.5 * invScale;
+        for (const ep of [startPt, endPt]) {
+          ctx.fillStyle = "#10b981";
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 2 * invScale;
+          ctx.beginPath();
+          ctx.arc(ep[0], ep[1], er, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
     }
     ctx.restore();
   }

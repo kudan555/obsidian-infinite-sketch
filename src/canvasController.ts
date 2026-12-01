@@ -1,12 +1,15 @@
 import {
   combineBBoxes,
   computeBBox,
+  deformStrokeEndpoint,
+  findNearestStroke,
   Point2D,
   round2,
   screenToWorld,
   simplifyPoints,
   sliceStrokeByCircle,
   strokeSelectedByLasso,
+  transformStrokePoints,
 } from "./geometry";
 import {
   cloneStroke,
@@ -16,7 +19,7 @@ import {
   createSnapshotReplaceCommand,
   HistoryManager,
 } from "./history";
-import { renderCanvas } from "./renderer";
+import { renderCanvas, SelectionTransform } from "./renderer";
 import {
   BackgroundStyle,
   BrushType,
@@ -37,6 +40,14 @@ interface ActiveTouch {
   startY: number;
   startTime: number;
 }
+
+type SelectionDragMode =
+  | "none"
+  | "move"
+  | "scale"
+  | "rotate"
+  | "endpoint-start"
+  | "endpoint-end";
 
 export interface ControllerCallbacks {
   onDocumentChanged: () => void;
@@ -71,14 +82,22 @@ export class CanvasController {
   private activePointerId: number | null = null;
   private selectedIds = new Set<string>();
   private lassoPoints: Point2D[] = [];
+  private lassoStartScreen: Point2D | null = null;
+
+  // Continuous sweep eraser state
   private eraserCursor: { x: number; y: number; radius: number } | null = null;
+  private eraserLastWorld: Point2D | null = null;
   private eraserBeforeSnapshot: Stroke[] | null = null;
   private eraserModified = false;
 
-  // Zero-allocation selection dragging state
-  private isDraggingSelection = false;
+  // Selection transform / endpoint pull state
+  private selectionMode: SelectionDragMode = "none";
   private selectionDragStartWorld: Point2D | null = null;
-  private selectionDragOffset: Point2D | null = null;
+  private selectionPivot: Point2D = { x: 0, y: 0 };
+  private selectionStartDist = 1;
+  private selectionStartAngle = 0;
+  private selectionTransform: SelectionTransform | null = null;
+  private endpointOrigStroke: Stroke | null = null;
 
   // Panning (mouse / single-finger touch when palm rejection ON)
   private isPanning = false;
@@ -171,7 +190,8 @@ export class CanvasController {
     this.doc = doc;
     this.history.clear();
     this.selectedIds.clear();
-    this.selectionDragOffset = null;
+    this.selectionTransform = null;
+    this.selectionMode = "none";
     this.activeStroke = null;
     this.lassoPoints = [];
     this.callbacks.onSelectionChanged(0);
@@ -225,7 +245,7 @@ export class CanvasController {
         renderCanvas(this.ctx, this.width, this.height, this.doc, {
           activeStroke: this.activeStroke,
           selectedIds: this.selectedIds,
-          selectionDragOffset: this.selectionDragOffset,
+          selectionTransform: this.selectionTransform,
           lassoPoints: this.lassoPoints,
           eraserCursor: this.eraserCursor,
         });
@@ -272,7 +292,6 @@ export class CanvasController {
 
     const pos = this.getCanvasLocalPos(e);
 
-    // Track touch pointers for multi-touch pan/zoom/rotate & 2/3-finger tap undo/redo
     if (e.pointerType === "touch") {
       if (this.touches.size === 0) {
         this.maxConcurrentTouches = 0;
@@ -322,19 +341,23 @@ export class CanvasController {
     if (this.activeTool.kind === "eraser") {
       this.eraserBeforeSnapshot = this.doc.strokes.map(cloneStroke);
       this.eraserModified = false;
-      this.applyEraserAt(world);
+      this.eraserLastWorld = world;
+      this.applyEraserSweep(world, world);
       this.requestRender();
       return;
     }
 
     if (this.activeTool.kind === "lasso") {
-      if (this.selectedIds.size > 0 && this.isPointInSelectionBBox(world)) {
-        this.isDraggingSelection = true;
-        this.selectionDragStartWorld = world;
-        this.selectionDragOffset = { x: 0, y: 0 };
-        return;
+      if (this.selectedIds.size > 0) {
+        const hitMode = this.hitTestSelectionHandles(world);
+        if (hitMode !== "none") {
+          this.beginSelectionGesture(hitMode, world);
+          return;
+        }
       }
+      // Start new lasso (or 1-tap select if released quickly without dragging)
       this.clearSelection();
+      this.lassoStartScreen = pos;
       this.lassoPoints = [world];
       this.requestRender();
       return;
@@ -406,7 +429,9 @@ export class CanvasController {
       for (const ev of batch) {
         const p = this.getCanvasLocalPos(ev);
         const w = screenToWorld(p.x, p.y, this.doc.viewport, this.width, this.height);
-        this.applyEraserAt(w);
+        const from = this.eraserLastWorld ?? w;
+        this.applyEraserSweep(from, w);
+        this.eraserLastWorld = w;
       }
       this.requestRender();
       return;
@@ -414,12 +439,8 @@ export class CanvasController {
 
     if (this.activeTool.kind === "lasso") {
       const world = screenToWorld(pos.x, pos.y, this.doc.viewport, this.width, this.height);
-      if (this.isDraggingSelection && this.selectionDragStartWorld) {
-        // Zero-allocation drag: just update offset!
-        this.selectionDragOffset = {
-          x: world.x - this.selectionDragStartWorld.x,
-          y: world.y - this.selectionDragStartWorld.y,
-        };
+      if (this.selectionMode !== "none") {
+        this.updateSelectionGesture(world);
         this.requestRender();
         return;
       }
@@ -433,7 +454,6 @@ export class CanvasController {
 
     if (this.activeStroke) {
       const smoothing = Math.min(1, Math.max(0, this.activeTool.smoothing));
-      // smoothing = 0 => alpha = 1 (raw input); smoothing = 1 => alpha = 0.16 (strong smoothing)
       const alpha = 1 - smoothing * 0.84;
       const minStep = (0.35 + smoothing * 1.1) / this.doc.viewport.zoom;
 
@@ -493,6 +513,7 @@ export class CanvasController {
 
     if (this.activeTool.kind === "eraser") {
       this.eraserCursor = null;
+      this.eraserLastWorld = null;
       if (this.eraserModified && this.eraserBeforeSnapshot) {
         this.history.push(
           createSnapshotReplaceCommand(this.eraserBeforeSnapshot, this.doc.strokes)
@@ -506,37 +527,26 @@ export class CanvasController {
     }
 
     if (this.activeTool.kind === "lasso") {
-      if (this.isDraggingSelection) {
-        this.isDraggingSelection = false;
-        this.selectionDragStartWorld = null;
-        const off = this.selectionDragOffset;
-        this.selectionDragOffset = null;
-
-        if (off && (Math.abs(off.x) > 0.01 || Math.abs(off.y) > 0.01)) {
-          const before = this.doc.strokes
-            .filter((s) => this.selectedIds.has(s.id))
-            .map(cloneStroke);
-          for (const s of this.doc.strokes) {
-            if (!this.selectedIds.has(s.id)) continue;
-            s.points = s.points.map((p) => [round2(p[0] + off.x), round2(p[1] + off.y), p[2]]);
-            s.bbox = [
-              round2(s.bbox[0] + off.x),
-              round2(s.bbox[1] + off.y),
-              round2(s.bbox[2] + off.x),
-              round2(s.bbox[3] + off.y),
-            ];
-          }
-          const after = this.doc.strokes
-            .filter((s) => this.selectedIds.has(s.id))
-            .map(cloneStroke);
-          this.history.push(createModifyStrokesCommand(before, after));
-          this.notifyChange();
-        }
+      if (this.selectionMode !== "none") {
+        this.commitSelectionGesture();
         this.requestRender();
         return;
       }
 
-      if (this.lassoPoints.length >= 3) {
+      const pos = this.getCanvasLocalPos(e);
+      const isTap =
+        this.lassoStartScreen &&
+        Math.hypot(pos.x - this.lassoStartScreen.x, pos.y - this.lassoStartScreen.y) < 10;
+
+      if (isTap) {
+        // 1-tap select nearest stroke (great for quick endpoint pull!)
+        const world = screenToWorld(pos.x, pos.y, this.doc.viewport, this.width, this.height);
+        const hit = findNearestStroke(this.doc.strokes, world.x, world.y, 16 / this.doc.viewport.zoom);
+        if (hit) {
+          this.selectedIds.add(hit.id);
+          this.callbacks.onSelectionChanged(1);
+        }
+      } else if (this.lassoPoints.length >= 3) {
         for (const s of this.doc.strokes) {
           if (strokeSelectedByLasso(s, this.lassoPoints)) {
             this.selectedIds.add(s.id);
@@ -545,13 +555,13 @@ export class CanvasController {
         this.callbacks.onSelectionChanged(this.selectedIds.size);
       }
       this.lassoPoints = [];
+      this.lassoStartScreen = null;
       this.requestRender();
       return;
     }
 
     if (this.activeStroke) {
       const smoothing = Math.min(1, Math.max(0, this.activeTool.smoothing));
-      // Light simplification scaled by smoothing so low smoothing preserves fine detail
       const simplifyDist = (0.15 + smoothing * 0.75) / this.doc.viewport.zoom;
       const simplified = simplifyPoints(this.activeStroke.points, simplifyDist);
       this.activeStroke.points = simplified;
@@ -581,11 +591,14 @@ export class CanvasController {
     this.activeStroke = null;
     this.activePointerId = null;
     this.lassoPoints = [];
+    this.lassoStartScreen = null;
     this.eraserCursor = null;
+    this.eraserLastWorld = null;
     this.eraserBeforeSnapshot = null;
     this.eraserModified = false;
-    this.isDraggingSelection = false;
-    this.selectionDragOffset = null;
+    this.selectionMode = "none";
+    this.selectionTransform = null;
+    this.endpointOrigStroke = null;
     this.requestRender();
   }
 
@@ -594,6 +607,190 @@ export class CanvasController {
       return e.pressure > 0 ? e.pressure : 0.5;
     }
     return 0.55;
+  }
+
+  // ---- Selection Handle Hit Testing & Transform Gestures ----
+
+  private hitTestSelectionHandles(world: Point2D): SelectionDragMode {
+    const selected = this.doc.strokes.filter((s) => this.selectedIds.has(s.id));
+    if (selected.length === 0) return "none";
+
+    const hitR = 20 / this.doc.viewport.zoom;
+
+    // 1. Single-stroke endpoint handles (highest priority!)
+    if (selected.length === 1 && selected[0].points.length >= 2) {
+      const pts = selected[0].points;
+      const sp = pts[0];
+      const ep = pts[pts.length - 1];
+      if (Math.hypot(world.x - ep[0], world.y - ep[1]) <= hitR) {
+        return "endpoint-end";
+      }
+      if (Math.hypot(world.x - sp[0], world.y - sp[1]) <= hitR) {
+        return "endpoint-start";
+      }
+    }
+
+    const bbox = combineBBoxes(selected);
+    if (!bbox) return "none";
+
+    const pad = 10 / this.doc.viewport.zoom;
+    const rx = bbox[0] - pad;
+    const ry = bbox[1] - pad;
+    const rw = bbox[2] - bbox[0] + pad * 2;
+    const rh = bbox[3] - bbox[1] + pad * 2;
+
+    // 2. Top-center rotation handle
+    const rotX = rx + rw / 2;
+    const rotY = ry - 24 / this.doc.viewport.zoom;
+    if (Math.hypot(world.x - rotX, world.y - rotY) <= hitR) {
+      return "rotate";
+    }
+
+    // 3. 4 corner resize handles
+    const corners: [number, number][] = [
+      [rx, ry],
+      [rx + rw, ry],
+      [rx + rw, ry + rh],
+      [rx, ry + rh],
+    ];
+    for (const [cx, cy] of corners) {
+      if (Math.hypot(world.x - cx, world.y - cy) <= hitR) {
+        return "scale";
+      }
+    }
+
+    // 4. Inside bounding box => move
+    if (world.x >= rx && world.x <= rx + rw && world.y >= ry && world.y <= ry + rh) {
+      return "move";
+    }
+
+    return "none";
+  }
+
+  private beginSelectionGesture(mode: SelectionDragMode, world: Point2D): void {
+    this.selectionMode = mode;
+    this.selectionDragStartWorld = world;
+
+    const selected = this.doc.strokes.filter((s) => this.selectedIds.has(s.id));
+    if (mode === "endpoint-start" || mode === "endpoint-end") {
+      this.endpointOrigStroke = selected[0] ? cloneStroke(selected[0]) : null;
+      this.selectionTransform = null;
+      return;
+    }
+
+    const bbox = combineBBoxes(selected);
+    const pivotX = bbox ? (bbox[0] + bbox[2]) * 0.5 : world.x;
+    const pivotY = bbox ? (bbox[1] + bbox[3]) * 0.5 : world.y;
+    this.selectionPivot = { x: pivotX, y: pivotY };
+    this.selectionStartDist = Math.max(8 / this.doc.viewport.zoom, Math.hypot(world.x - pivotX, world.y - pivotY));
+    this.selectionStartAngle = Math.atan2(world.y - pivotY, world.x - pivotX);
+    this.selectionTransform = {
+      dx: 0,
+      dy: 0,
+      pivotX,
+      pivotY,
+      scale: 1,
+      rotation: 0,
+    };
+  }
+
+  private updateSelectionGesture(world: Point2D): void {
+    if (!this.selectionDragStartWorld) return;
+
+    if (
+      (this.selectionMode === "endpoint-start" || this.selectionMode === "endpoint-end") &&
+      this.endpointOrigStroke
+    ) {
+      const dx = world.x - this.selectionDragStartWorld.x;
+      const dy = world.y - this.selectionDragStartWorld.y;
+      const which = this.selectionMode === "endpoint-start" ? "start" : "end";
+      const target = this.doc.strokes.find((s) => s.id === this.endpointOrigStroke!.id);
+      if (target) {
+        target.points = deformStrokeEndpoint(this.endpointOrigStroke.points, which, dx, dy);
+        target.bbox = computeBBox(target.points, target.width);
+      }
+      return;
+    }
+
+    if (!this.selectionTransform) return;
+
+    if (this.selectionMode === "move") {
+      this.selectionTransform.dx = world.x - this.selectionDragStartWorld.x;
+      this.selectionTransform.dy = world.y - this.selectionDragStartWorld.y;
+    } else if (this.selectionMode === "scale") {
+      const dist = Math.hypot(
+        world.x - this.selectionPivot.x,
+        world.y - this.selectionPivot.y
+      );
+      this.selectionTransform.scale = Math.min(8, Math.max(0.15, dist / this.selectionStartDist));
+    } else if (this.selectionMode === "rotate") {
+      const angle = Math.atan2(
+        world.y - this.selectionPivot.y,
+        world.x - this.selectionPivot.x
+      );
+      this.selectionTransform.rotation = angle - this.selectionStartAngle;
+    }
+  }
+
+  private commitSelectionGesture(): void {
+    const mode = this.selectionMode;
+    this.selectionMode = "none";
+    this.selectionDragStartWorld = null;
+
+    if ((mode === "endpoint-start" || mode === "endpoint-end") && this.endpointOrigStroke) {
+      const target = this.doc.strokes.find((s) => s.id === this.endpointOrigStroke!.id);
+      if (target) {
+        this.history.push(
+          createModifyStrokesCommand([this.endpointOrigStroke], [cloneStroke(target)])
+        );
+        this.notifyChange();
+      }
+      this.endpointOrigStroke = null;
+      return;
+    }
+
+    const xf = this.selectionTransform;
+    this.selectionTransform = null;
+    if (!xf) return;
+
+    const changed =
+      Math.abs(xf.dx) > 0.01 ||
+      Math.abs(xf.dy) > 0.01 ||
+      Math.abs(xf.scale - 1) > 0.005 ||
+      Math.abs(xf.rotation) > 0.005;
+
+    if (!changed) return;
+
+    const before = this.doc.strokes
+      .filter((s) => this.selectedIds.has(s.id))
+      .map(cloneStroke);
+
+    for (const s of this.doc.strokes) {
+      if (!this.selectedIds.has(s.id)) continue;
+      if (xf.scale !== 1 || xf.rotation !== 0) {
+        s.points = transformStrokePoints(
+          s.points,
+          xf.pivotX,
+          xf.pivotY,
+          xf.scale,
+          xf.rotation
+        );
+        if (xf.scale !== 1) {
+          s.width = round2(Math.min(120, Math.max(0.4, s.width * xf.scale)));
+        }
+      }
+      if (xf.dx !== 0 || xf.dy !== 0) {
+        s.points = s.points.map((p) => [round2(p[0] + xf.dx), round2(p[1] + xf.dy), p[2]]);
+      }
+      s.bbox = computeBBox(s.points, s.width);
+    }
+
+    const after = this.doc.strokes
+      .filter((s) => this.selectedIds.has(s.id))
+      .map(cloneStroke);
+
+    this.history.push(createModifyStrokesCommand(before, after));
+    this.notifyChange();
   }
 
   // ---- Multi-touch Pinch / Pan / Rotate ----
@@ -769,16 +966,29 @@ export class CanvasController {
     }
   }
 
-  // ---- Slice Eraser & Selection Helpers ----
+  // ---- Continuous Sweep Slice Eraser ----
 
-  private applyEraserAt(world: Point2D): void {
+  private applyEraserSweep(from: Point2D, to: Point2D): void {
     const radius = this.activeTool.width / this.doc.viewport.zoom;
-    this.eraserCursor = { x: world.x, y: world.y, radius };
+    const dist = Math.hypot(to.x - from.x, to.y - from.y);
+    const stepSize = Math.max(0.5, radius * 0.35);
+    const steps = Math.max(1, Math.ceil(dist / stepSize));
+
+    for (let sIdx = 1; sIdx <= steps; sIdx++) {
+      const t = sIdx / steps;
+      const wx = from.x + (to.x - from.x) * t;
+      const wy = from.y + (to.y - from.y) * t;
+      this.applyEraserCircle(wx, wy, radius);
+    }
+    this.eraserCursor = { x: to.x, y: to.y, radius };
+  }
+
+  private applyEraserCircle(wx: number, wy: number, radius: number): void {
     const nextStrokes: Stroke[] = [];
     let changed = false;
 
     for (const s of this.doc.strokes) {
-      const sliced = sliceStrokeByCircle(s, world.x, world.y, radius);
+      const sliced = sliceStrokeByCircle(s, wx, wy, radius);
       if (sliced === null) {
         nextStrokes.push(s);
       } else {
@@ -794,19 +1004,6 @@ export class CanvasController {
       this.doc.strokes = nextStrokes;
       this.eraserModified = true;
     }
-  }
-
-  private isPointInSelectionBBox(world: Point2D): boolean {
-    const selected = this.doc.strokes.filter((s) => this.selectedIds.has(s.id));
-    const bbox = combineBBoxes(selected);
-    if (!bbox) return false;
-    const pad = 12 / this.doc.viewport.zoom;
-    return (
-      world.x >= bbox[0] - pad &&
-      world.x <= bbox[2] + pad &&
-      world.y >= bbox[1] - pad &&
-      world.y <= bbox[3] + pad
-    );
   }
 
   // ---- Public Editing Actions ----
@@ -832,7 +1029,8 @@ export class CanvasController {
   clearSelection(): void {
     if (this.selectedIds.size === 0) return;
     this.selectedIds.clear();
-    this.selectionDragOffset = null;
+    this.selectionTransform = null;
+    this.selectionMode = "none";
     this.callbacks.onSelectionChanged(0);
     this.requestRender();
   }

@@ -329,3 +329,97 @@ export function simplifyPoints(points: StrokePoint[], minDist: number): StrokePo
   result.push([round2(end[0]), round2(end[1]), round2(end[2])]);
   return result;
 }
+
+/** Find the topmost stroke within maxDist of a world point (for 1-tap selection). */
+export function findNearestStroke(
+  strokes: Stroke[],
+  wx: number,
+  wy: number,
+  maxDist: number
+): Stroke | null {
+  for (let i = strokes.length - 1; i >= 0; i--) {
+    const s = strokes[i];
+    const r = maxDist + s.width * 0.5;
+    if (
+      wx + r < s.bbox[0] ||
+      wx - r > s.bbox[2] ||
+      wy + r < s.bbox[1] ||
+      wy - r > s.bbox[3]
+    ) {
+      continue;
+    }
+    const rSq = r * r;
+    const pts = s.points;
+    if (pts.length === 1) {
+      const dx = wx - pts[0][0];
+      const dy = wy - pts[0][1];
+      if (dx * dx + dy * dy <= rSq) return s;
+    } else {
+      for (let j = 0; j < pts.length - 1; j++) {
+        if (
+          pointToSegmentDistSq(wx, wy, pts[j][0], pts[j][1], pts[j + 1][0], pts[j + 1][1]) <=
+          rSq
+        ) {
+          return s;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Smoothly deform a stroke by pulling either its start or end point by (dx, dy).
+ * Uses a cosine falloff along arc length so the line stretches/bends naturally like Concepts Nudge.
+ */
+export function deformStrokeEndpoint(
+  origPoints: StrokePoint[],
+  which: "start" | "end",
+  dx: number,
+  dy: number
+): StrokePoint[] {
+  const n = origPoints.length;
+  if (n === 0) return [];
+  if (n === 1) {
+    return [[round2(origPoints[0][0] + dx), round2(origPoints[0][1] + dy), origPoints[0][2]]];
+  }
+
+  // Compute cumulative arc length
+  const cumLen = new Float64Array(n);
+  for (let i = 1; i < n; i++) {
+    cumLen[i] =
+      cumLen[i - 1] +
+      Math.hypot(origPoints[i][0] - origPoints[i - 1][0], origPoints[i][1] - origPoints[i - 1][1]);
+  }
+  const totalLen = Math.max(1e-5, cumLen[n - 1]);
+
+  return origPoints.map((p, i) => {
+    // t = 1 at the pulled endpoint, 0 at the opposite anchor endpoint
+    const frac = cumLen[i] / totalLen;
+    const t = which === "end" ? frac : 1 - frac;
+    // Smooth ease-in-out cosine weight so anchor stays pinned and curve bends smoothly
+    const w = 0.5 - 0.5 * Math.cos(Math.PI * Math.pow(t, 1.35));
+    return [round2(p[0] + dx * w), round2(p[1] + dy * w), p[2]];
+  });
+}
+
+/** Transform points around pivot by scale and rotation. */
+export function transformStrokePoints(
+  points: StrokePoint[],
+  pivotX: number,
+  pivotY: number,
+  scale: number,
+  rotation: number
+): StrokePoint[] {
+  const cos = Math.cos(rotation);
+  const sin = Math.sin(rotation);
+  return points.map((p) => {
+    const rx = (p[0] - pivotX) * scale;
+    const ry = (p[1] - pivotY) * scale;
+    return [
+      round2(pivotX + rx * cos - ry * sin),
+      round2(pivotY + rx * sin + ry * cos),
+      p[2],
+    ];
+  });
+}

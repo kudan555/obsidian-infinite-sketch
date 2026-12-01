@@ -1,6 +1,6 @@
 {
   "name": "obsidian-infinite-sketch",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Concepts-inspired infinite vector sketching plugin for Obsidian (Android & Windows).",
   "main": "main.js",
   "scripts": {

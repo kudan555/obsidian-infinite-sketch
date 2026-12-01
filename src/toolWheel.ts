@@ -314,7 +314,7 @@ export class SketchOverlayUI {
     if (slot.kind === "lasso") {
       this.inspectorEl.createDiv({
         cls: "isketch-inspector-hint",
-        text: "囲んで選択 → 枠内ドラッグで移動、下のバーで色・太さ・削除を変更できます。",
+        text: "タップまたは囲んで選択 → 枠内ドラッグで移動、四隅の丸で拡大縮小、上の青丸で回転。1本選択時は緑の端点をぐいっと引っ張って修正できます。",
       });
       return;
     }
@@ -469,39 +469,37 @@ export class SketchOverlayUI {
       btn.addEventListener("click", () => this.callbacks.onSelectionColor(hex));
     }
 
-    const thinBtn = this.selectionBarEl.createEl("button", {
-      cls: "isketch-icon-btn",
-      attr: { "aria-label": "線を細くする" },
-    });
-    setIcon(thinBtn, "minus");
-    thinBtn.addEventListener("click", () => this.callbacks.onSelectionWidthScale(0.8));
+    const addActionBtn = (
+      iconName: string,
+      label: string,
+      aria: string,
+      extraCls: string,
+      onClick: () => void
+    ) => {
+      const btn = this.selectionBarEl.createEl("button", {
+        cls: `isketch-action-btn ${extraCls}`.trim(),
+        attr: { "aria-label": aria },
+      });
+      const ic = btn.createSpan({ cls: "isketch-btn-icon" });
+      setIcon(ic, iconName);
+      if (label) btn.createSpan({ text: label });
+      btn.addEventListener("click", onClick);
+    };
 
-    const thickBtn = this.selectionBarEl.createEl("button", {
-      cls: "isketch-icon-btn",
-      attr: { "aria-label": "線を太くする" },
-    });
-    setIcon(thickBtn, "plus");
-    thickBtn.addEventListener("click", () => this.callbacks.onSelectionWidthScale(1.25));
-
-    const dupBtn = this.selectionBarEl.createEl("button", {
-      cls: "isketch-icon-btn",
-      attr: { "aria-label": "複製" },
-    });
-    setIcon(dupBtn, "copy");
-    dupBtn.addEventListener("click", () => this.callbacks.onSelectionDuplicate());
-
-    const delBtn = this.selectionBarEl.createEl("button", {
-      cls: "isketch-icon-btn isketch-btn-danger",
-      attr: { "aria-label": "削除 (Delete)" },
-    });
-    setIcon(delBtn, "trash-2");
-    delBtn.addEventListener("click", () => this.callbacks.onSelectionDelete());
-
-    const clearBtn = this.selectionBarEl.createEl("button", {
-      cls: "isketch-icon-btn",
-      attr: { "aria-label": "選択解除 (Esc)" },
-    });
-    setIcon(clearBtn, "x");
-    clearBtn.addEventListener("click", () => this.callbacks.onSelectionClear());
+    addActionBtn("minus", "細", "線を細くする", "", () =>
+      this.callbacks.onSelectionWidthScale(0.8)
+    );
+    addActionBtn("plus", "太", "線を太くする", "", () =>
+      this.callbacks.onSelectionWidthScale(1.25)
+    );
+    addActionBtn("copy", "複製", "複製", "", () =>
+      this.callbacks.onSelectionDuplicate()
+    );
+    addActionBtn("trash-2", "削除", "削除 (Delete)", "isketch-btn-danger", () =>
+      this.callbacks.onSelectionDelete()
+    );
+    addActionBtn("x", "", "選択解除 (Esc)", "", () =>
+      this.callbacks.onSelectionClear()
+    );
   }
 }
